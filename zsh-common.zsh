@@ -25,3 +25,5 @@ alias grep='grep --color=auto'
 source $HOME/.z.sh
 
 [ -d ~/.cargo/bin ] && export PATH=$PATH:~/.cargo/bin
+
+set -o emacs
