@@ -4,9 +4,6 @@
     "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review stack --watch",
     "cwd": "$ZED_WORKTREE_ROOT",
     "hide": "never",
-    "env": {
-      "JJ_PAGER": "cat",
-    },
     "allow_concurrent_runs": true,
     "use_new_terminal": false,
     "save": "none",
@@ -118,7 +115,7 @@
   },
   {
     "label": "PR: open for review",
-    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review open",
+    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review open && ~/.config/zed/zed-pr-review/target/release/zed-pr-review stack --watch",
     "cwd": "$ZED_WORKTREE_ROOT",
     "save": "all",
     "reveal": "always",
@@ -153,7 +150,7 @@
   },
   {
     "label": "PR: finish review",
-    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review finish --editor 'zed --existing --wait'",
+    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review finish --editor 'zed --existing --wait' && sleep 5",
     "cwd": "$ZED_WORKTREE_ROOT",
     "save": "none",
     "reveal": "always",
@@ -187,7 +184,7 @@
   },
   {
     "label": "PR: feedback",
-    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review feedback --editor 'zed --existing --wait'",
+    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review feedback --editor 'zed --existing --wait' && sleep 5",
     "cwd": "$ZED_WORKTREE_ROOT",
     "save": "none",
     "reveal": "always",
