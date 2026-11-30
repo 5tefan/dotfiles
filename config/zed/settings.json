@@ -53,6 +53,9 @@
     "dock": "left",
     "tool_permissions": {
       "tools": {
+        "create_directory": {
+          "default": "allow"
+        },
         "copy_path": {
           "default": "allow",
         },
