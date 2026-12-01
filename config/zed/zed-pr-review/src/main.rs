@@ -528,6 +528,10 @@ fn run(cli: Cli) -> Result<()> {
             agent,
         } => {
             draft.editable()?;
+            ensure!(
+                draft.submitted.is_none(),
+                "No pending comments; the previous review was already submitted"
+            );
             let offset = comment_index(index, &draft.comments)?;
             if body.is_some() || body_file.is_some() {
                 let raw = read_body_input(body.as_deref(), body_file.as_deref())?
@@ -557,6 +561,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         Action::Remove { index } => {
             draft.editable()?;
+            ensure!(
+                draft.submitted.is_none(),
+                "No pending comments; the previous review was already submitted"
+            );
             let offset = comment_index(index, &draft.comments)?;
             draft.comments.remove(offset);
             store.save(&draft)?;
@@ -725,8 +733,12 @@ fn comment_explicit(
     let mut draft = store
         .load()?
         .unwrap_or_else(|| Draft::new(entry.pr.clone()));
-    draft.editable()?;
-    draft.check_revision(&entry.pr)?;
+    let legacy_archive = if draft.submitted.is_some() && !draft.comments.is_empty() {
+        Some(draft.clone())
+    } else {
+        None
+    };
+    draft.prepare_for_review(&entry.pr)?;
 
     let blob = client.blob(&entry.pr.head_sha, path)?;
     let comment = make_comment_from_lines(
@@ -755,6 +767,9 @@ fn comment_explicit(
         );
     }
 
+    if let Some(old) = legacy_archive {
+        let _ = store.archive(&old);
+    }
     draft.comments.push(comment);
     store.save(&draft)?;
     let index = draft.comments.len();
@@ -790,10 +805,16 @@ fn review_info(cli: &Cli, directory: &Path, json_output: bool) -> Result<()> {
             let draft = fs::read(&draft_path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Draft>(&bytes).ok());
-            let draft_comment_count = draft.as_ref().map_or(0, |d| d.comments.len());
+            let draft_comment_count = draft.as_ref().map_or(0, |d| {
+                if d.pr.same_revision(&entry.pr) {
+                    d.pending_comments().len()
+                } else {
+                    0
+                }
+            });
             let submitted_state = draft
                 .as_ref()
-                .and_then(|d| d.submitted.as_ref().map(|r| r.state.clone()));
+                .and_then(|d| d.submitted_for(&entry.pr).map(|r| r.state.clone()));
             let has_uncertain_attempt = draft.as_ref().is_some_and(|d| d.attempt.is_some());
             let is_current = current_change
                 .as_deref()
@@ -958,8 +979,12 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
     let mut draft = store
         .load()?
         .unwrap_or_else(|| Draft::new(entry.pr.clone()));
-    draft.editable()?;
-    draft.check_revision(&entry.pr)?;
+    let legacy_archive = if draft.submitted.is_some() && !draft.comments.is_empty() {
+        Some(draft.clone())
+    } else {
+        None
+    };
+    draft.prepare_for_review(&entry.pr)?;
 
     let selection_root = configured_root(directory, &root);
     let relative_path = repo_path(&selection_root, &selection.file)?;
@@ -1010,6 +1035,9 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
         body.trim().to_owned(),
     )?;
     comment.agent = agent;
+    if let Some(old) = legacy_archive {
+        let _ = store.archive(&old);
+    }
     draft.comments.push(comment);
     store.save(&draft)?;
     println!(
@@ -1046,7 +1074,8 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
     let choice = match cli.command {
         Action::Finish => review_menu::choose(
             &format!("#{} — {}", entry.pr.number, entry.pr.title),
-            draft.comments.len(),
+            draft.pending_comments().len(),
+            draft.submitted_for(&entry.pr).map(|r| r.state.as_str()),
         )?,
         Action::Cancel { yes } => {
             if yes
@@ -1520,9 +1549,9 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
 }
 
 fn list(draft: &Draft, draft_dir: &Path, json_output: bool) -> Result<()> {
+    let pending = draft.pending_comments();
     if json_output {
-        let comments: Vec<Value> = draft
-            .comments
+        let comments: Vec<Value> = pending
             .iter()
             .enumerate()
             .map(|(index, comment)| {
@@ -1565,8 +1594,8 @@ fn list(draft: &Draft, draft_dir: &Path, json_output: bool) -> Result<()> {
     if draft.attempt.is_some() {
         println!("Submission outcome is uncertain. Run recover before making changes or retrying.");
     }
-    println!("{} saved comments:", draft.comments.len());
-    for (index, comment) in draft.comments.iter().enumerate() {
+    println!("{} saved comments:", pending.len());
+    for (index, comment) in pending.iter().enumerate() {
         println!(
             "\n{}. {}:{}–{} RIGHT{}\n{}",
             index + 1,
@@ -1604,10 +1633,15 @@ fn submit(
     editor: Option<&str>,
 ) -> Result<()> {
     draft.editable()?;
-    if reconcile_retry_history(client, store, draft)? {
+    if draft.submitted.is_none() && reconcile_retry_history(client, store, draft)? {
         return Ok(());
     }
-    draft.check_revision(current)?;
+    let legacy_archive = if draft.submitted.is_some() && !draft.comments.is_empty() {
+        Some(draft.clone())
+    } else {
+        None
+    };
+    draft.prepare_for_review(current)?;
     ensure!(
         event == "COMMENT" || !current.author.eq_ignore_ascii_case(&current.reviewer),
         "GitHub does not allow approving or requesting changes on your own PR"
@@ -1663,6 +1697,9 @@ fn submit(
         "body": message.trim(),
         "comments": draft.comments.iter().map(Comment::api_value).collect::<Vec<_>>()
     });
+    if let Some(old) = legacy_archive {
+        let _ = store.archive(&old);
+    }
     draft.attempt = Some(Attempt {
         payload: payload.clone(),
         previous_review_ids,
@@ -1672,9 +1709,8 @@ fn submit(
         .submit(&draft.pr, &payload)
         .context("Draft and submission attempt preserved. Run recover; do not blindly retry")?;
     let receipt = verify_receipt(&response, &draft.pr, &payload)?;
-    draft.submitted = Some(receipt);
-    draft.attempt = None;
-    store.save(draft).context(
+    let comment_count = draft.comments.len();
+    draft.record_submitted(store, receipt).context(
         "GitHub accepted the review, but saving the receipt failed. Run recover before retrying",
     )?;
     let receipt = draft
@@ -1683,9 +1719,7 @@ fn submit(
         .context("Missing submission receipt")?;
     println!(
         "Submitted {} with {} comments: {}",
-        receipt.state,
-        draft.comments.len(),
-        receipt.url
+        receipt.state, comment_count, receipt.url
     );
     match client.read_pr(draft.pr.number) {
         Ok(after) if !draft.pr.same_revision(&after) => eprintln!(
@@ -1819,9 +1853,7 @@ fn record_recovery(store: &Store, draft: &mut Draft, receipt: Receipt) -> Result
         "Recovered submitted review: {} — {}",
         receipt.state, receipt.url
     );
-    draft.submitted = Some(receipt);
-    draft.attempt = None;
-    store.save(draft)
+    draft.record_submitted(store, receipt)
 }
 
 fn reconcile_retry_history(client: &Client, store: &Store, draft: &mut Draft) -> Result<bool> {

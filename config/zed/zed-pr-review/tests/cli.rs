@@ -36,6 +36,8 @@ fn write_executable(path: &Path, content: &str) -> Result<()> {
 struct StackFixture {
     _temp: TempDir,
     root: PathBuf,
+    server: PathBuf,
+    control: PathBuf,
     bin_dir: PathBuf,
     gh_calls: PathBuf,
     gh_payloads: PathBuf,
@@ -327,6 +329,8 @@ fi
         Ok(Self {
             _temp: temp,
             root,
+            server,
+            control,
             bin_dir,
             gh_calls,
             gh_payloads,
@@ -1038,6 +1042,287 @@ fn edit_and_remove_work_offline_on_active_review_stack() -> Result<()> {
         fs::read_to_string(&fx.gh_calls)?.trim().is_empty(),
         "offline edit/remove unexpectedly called gh"
     );
+
+    Ok(())
+}
+
+#[test]
+fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
+    let fx = StackFixture::new()?;
+    let git_bin = real_git();
+
+    // 1. Open PR #101, add an inline comment, and request changes (choice 4).
+    assert!(
+        fx.run_cli(&["open", "--pr", "101"], "", &[])?
+            .status
+            .success()
+    );
+    let c1 = fx.run_cli(
+        &[
+            "comment",
+            "--path",
+            "one.txt",
+            "--line",
+            "1",
+            "--body",
+            "please fix alpha",
+        ],
+        "",
+        &[],
+    )?;
+    assert!(
+        c1.status.success(),
+        "comment 1 failed: {}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    let req = fx.run_cli(
+        &["--editor", fx.editor.to_str().unwrap(), "finish"],
+        "4\n",
+        &[("TEST_EDITOR_BODY", "Needs one fix")],
+    )?;
+    assert!(
+        req.status.success(),
+        "request changes failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&req.stdout),
+        String::from_utf8_lossy(&req.stderr)
+    );
+
+    // Submitted review clears pending comments and shows the receipt in `list` and `jj l`.
+    let list_after_req = fx.run_cli(&["list", "--pr", "101", "--json"], "", &[])?;
+    assert!(list_after_req.status.success());
+    let list_json: serde_json::Value = serde_json::from_slice(&list_after_req.stdout)?;
+    assert_eq!(list_json["comments"].as_array().unwrap().len(), 0);
+    assert_eq!(list_json["submitted"]["state"], "CHANGES_REQUESTED");
+
+    let render_badges = |root: &Path| -> Result<String> {
+        let snap = zed_pr_review::log_data::load(root)?;
+        Ok(snap
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    };
+    let badges1 = render_badges(&fx.root)?;
+    assert!(
+        badges1.contains("[✗ changes requested]"),
+        "expected [✗ changes requested] in:\n{badges1}"
+    );
+
+    // 2. Aborting a follow-up review with a blank message keeps the prior CHANGES_REQUESTED receipt.
+    let aborted = fx.run_cli(
+        &["--editor", fx.editor.to_str().unwrap(), "finish"],
+        "3\n",
+        &[("TEST_EDITOR_BODY", "")],
+    )?;
+    assert!(aborted.status.success());
+    assert!(
+        String::from_utf8_lossy(&aborted.stdout).contains("last submitted: CHANGES_REQUESTED"),
+        "expected last submitted state in menu output:\n{}",
+        String::from_utf8_lossy(&aborted.stdout)
+    );
+    let badges_after_abort = render_badges(&fx.root)?;
+    assert!(
+        badges_after_abort.contains("[✗ changes requested]"),
+        "blank abort should preserve prior receipt in:\n{badges_after_abort}"
+    );
+
+    // 3. Follow-up approval on the same revision succeeds cleanly with 0 inline comments.
+    let approve_same = fx.run_cli(
+        &["--editor", fx.editor.to_str().unwrap(), "finish"],
+        "3\n",
+        &[("TEST_EDITOR_BODY", "Actually looks good as-is")],
+    )?;
+    assert!(
+        approve_same.status.success(),
+        "follow-up approve failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&approve_same.stdout),
+        String::from_utf8_lossy(&approve_same.stderr)
+    );
+    let badges2 = render_badges(&fx.root)?;
+    assert!(
+        badges2.contains("[✓ approved]"),
+        "expected [✓ approved] in:\n{badges2}"
+    );
+
+    // 4. Draft an unsubmitted comment on PR #102 so we can verify stale-draft preservation.
+    assert!(fx.run_cli(&["sf"], "", &[])?.status.success());
+    let c102 = fx.run_cli(
+        &[
+            "comment",
+            "--path",
+            "three.txt",
+            "--line",
+            "1",
+            "--body",
+            "unsubmitted note on 102",
+        ],
+        "",
+        &[],
+    )?;
+    assert!(c102.status.success());
+
+    // 5. Simulate the author pushing new commits to PR #101 and PR #102 on the remote.
+    let author_work = fx._temp.path().join("author-work");
+    run_ok(
+        Command::new(&git_bin)
+            .args(["clone"])
+            .arg(&fx.server)
+            .arg(&author_work),
+    )?;
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "config",
+        "user.name",
+        "Alice",
+    ]))?;
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "config",
+        "user.email",
+        "alice@example.com",
+    ]))?;
+    run_ok(
+        Command::new(&git_bin)
+            .current_dir(&author_work)
+            .args(["checkout", "feat/pr-101"]),
+    )?;
+    fs::write(author_work.join("one.txt"), "alpha fixed\nbeta\n")?;
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "commit",
+        "-am",
+        "address review feedback on 101",
+    ]))?;
+    let new_pr1_head = String::from_utf8(
+        Command::new(&git_bin)
+            .current_dir(&author_work)
+            .args(["rev-parse", "HEAD"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_owned();
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "push",
+        "--force",
+        "origin",
+        "HEAD:refs/heads/feat/pr-101",
+        "HEAD:refs/pull/101/head",
+    ]))?;
+
+    run_ok(
+        Command::new(&git_bin)
+            .current_dir(&author_work)
+            .args(["checkout", "feat/pr-102"]),
+    )?;
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "merge",
+        "--no-edit",
+        "feat/pr-101",
+    ]))?;
+    fs::write(author_work.join("three.txt"), "delta updated\nepsilon\n")?;
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "commit",
+        "-am",
+        "update 102 with a new commit",
+    ]))?;
+    let new_pr2_head = String::from_utf8(
+        Command::new(&git_bin)
+            .current_dir(&author_work)
+            .args(["rev-parse", "HEAD"])
+            .output()?
+            .stdout,
+    )?
+    .trim()
+    .to_owned();
+    run_ok(Command::new(&git_bin).current_dir(&author_work).args([
+        "push",
+        "--force",
+        "origin",
+        "HEAD:refs/heads/feat/pr-102",
+        "HEAD:refs/pull/102/head",
+    ]))?;
+
+    let mut ctrl: serde_json::Value = serde_json::from_slice(&fs::read(&fx.control)?)?;
+    ctrl["pulls"][0]["head"]["sha"] = json!(new_pr1_head);
+    ctrl["pulls_by_number"]["101"]["head"]["sha"] = json!(new_pr1_head);
+    ctrl["pulls"][1]["head"]["sha"] = json!(new_pr2_head);
+    ctrl["pulls"][1]["base"]["sha"] = json!(new_pr1_head);
+    ctrl["pulls_by_number"]["102"]["head"]["sha"] = json!(new_pr2_head);
+    ctrl["pulls_by_number"]["102"]["base"]["sha"] = json!(new_pr1_head);
+    ctrl["files_by_number"]["101"][0]["patch"] = json!("@@ -0,0 +1,2 @@\n+alpha fixed\n+beta");
+    ctrl["files_by_number"]["102"][0]["patch"] = json!("@@ -0,0 +1,2 @@\n+delta updated\n+epsilon");
+    fs::write(&fx.control, serde_json::to_vec_pretty(&ctrl)?)?;
+
+    // 6. Re-run `open --pr 101` (ctrl-shift-g).
+    // PR #101's submitted review should be archived and cleared; PR #102's unsubmitted comment is kept.
+    let reopen = fx.run_cli(&["open", "--pr", "101"], "", &[])?;
+    assert!(
+        reopen.status.success(),
+        "reopen 101 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&reopen.stdout),
+        String::from_utf8_lossy(&reopen.stderr)
+    );
+    let reopen_stdout = String::from_utf8_lossy(&reopen.stdout);
+    assert!(
+        reopen_stdout.contains("PR #101 updated; archived previous APPROVED review."),
+        "expected archive notice in:\n{reopen_stdout}"
+    );
+    assert!(
+        reopen_stdout.contains("PR #102 updated on GitHub; 1 unsubmitted local comment"),
+        "expected stale warning for PR #102 in:\n{reopen_stdout}"
+    );
+
+    let badges3 = render_badges(&fx.root)?;
+    assert!(
+        !badges3.contains("[✓ approved]"),
+        "stale approved badge should not appear on updated PR #101:\n{badges3}"
+    );
+    assert!(
+        badges3.contains("[! 1 stale]"),
+        "expected [! 1 stale] badge on updated PR #102:\n{badges3}"
+    );
+
+    // 7. Approving the updated PR #101 via `finish` succeeds immediately without needing discard!
+    let approve_new = fx.run_cli(
+        &["--editor", fx.editor.to_str().unwrap(), "finish"],
+        "3\n",
+        &[("TEST_EDITOR_BODY", "Thanks for the fix, LGTM")],
+    )?;
+    assert!(
+        approve_new.status.success(),
+        "approve updated 101 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&approve_new.stdout),
+        String::from_utf8_lossy(&approve_new.stderr)
+    );
+
+    // Verify all 3 review payloads posted to GitHub had the right events and comment counts.
+    let payloads_raw = fs::read_to_string(&fx.gh_payloads)?;
+    let payloads: Vec<serde_json::Value> = payloads_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(payloads.len(), 3);
+    assert_eq!(payloads[0]["payload"]["event"], "REQUEST_CHANGES");
+    assert_eq!(
+        payloads[0]["payload"]["comments"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(payloads[1]["payload"]["event"], "APPROVE");
+    assert_eq!(
+        payloads[1]["payload"]["comments"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(payloads[2]["payload"]["event"], "APPROVE");
+    assert_eq!(
+        payloads[2]["payload"]["comments"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(payloads[2]["payload"]["commit_id"], new_pr1_head);
 
     Ok(())
 }

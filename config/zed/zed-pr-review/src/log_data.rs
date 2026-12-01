@@ -156,6 +156,14 @@ fn format_review_badge(revision: &Revision, status: &ReviewStatus) -> Option<Spa
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     }
+    if status.stale_comments > 0 {
+        return Some(Span::styled(
+            format!("[! {} stale]", status.stale_comments),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
     if status.pending_comments > 0 {
         return Some(Span::styled(
             format!("[{} pending]", status.pending_comments),
@@ -1168,13 +1176,22 @@ mod tests {
             current: true,
             divergent: false,
         };
+        let rev_stale = Revision {
+            change_id: "q".repeat(32),
+            commit_id: "4".repeat(40),
+            immutable: false,
+            current: false,
+            divergent: false,
+        };
         let output = format!(
-            "@  {}pppppppp{} review/pr-123\n○  {}kkkkkkkk{} review/pr-122\n○  {}mmmmmmmm{} review/pr-121\n",
+            "@  {}pppppppp{} review/pr-123\n○  {}kkkkkkkk{} review/pr-122\n○  {}mmmmmmmm{} review/pr-121\n○  {}qqqqqqqq{} review/pr-120\n",
             open(&rev_modified),
             CLOSE,
             open(&rev_pending),
             CLOSE,
             open(&rev_approved),
+            CLOSE,
+            open(&rev_stale),
             CLOSE,
         );
         let mut snapshot = parse(output.as_bytes());
@@ -1186,6 +1203,7 @@ mod tests {
                     pr_url: "https://github.com/org/repo/pull/122".into(),
                     expected_commit_id: rev_pending.commit_id.clone(),
                     pending_comments: 2,
+                    stale_comments: 0,
                     submitted_state: None,
                 },
             ),
@@ -1195,7 +1213,8 @@ mod tests {
                     pr_number: 121,
                     pr_url: "https://github.com/org/repo/pull/121".into(),
                     expected_commit_id: rev_approved.commit_id.clone(),
-                    pending_comments: 1,
+                    pending_comments: 0,
+                    stale_comments: 0,
                     submitted_state: Some("APPROVED".into()),
                 },
             ),
@@ -1206,6 +1225,18 @@ mod tests {
                     pr_url: "https://github.com/org/repo/pull/123".into(),
                     expected_commit_id: "f".repeat(40),
                     pending_comments: 1,
+                    stale_comments: 0,
+                    submitted_state: None,
+                },
+            ),
+            (
+                rev_stale.change_id.clone(),
+                ReviewStatus {
+                    pr_number: 120,
+                    pr_url: "https://github.com/org/repo/pull/120".into(),
+                    expected_commit_id: rev_stale.commit_id.clone(),
+                    pending_comments: 0,
+                    stale_comments: 3,
                     submitted_state: None,
                 },
             ),
@@ -1215,6 +1246,7 @@ mod tests {
         assert!(lines[0].ends_with("[! modified]"));
         assert!(lines[1].ends_with("[2 pending]"));
         assert!(lines[2].ends_with("[✓ approved]"));
+        assert!(lines[3].ends_with("[! 3 stale]"));
         assert_eq!(
             snapshot.pr_links.get(&rev_pending.change_id),
             Some(&PrLink {

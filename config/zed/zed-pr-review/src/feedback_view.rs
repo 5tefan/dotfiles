@@ -443,7 +443,7 @@ impl WatchWorkerState {
                 review_stack::review_entry_for_change(&self.state_dir, &rev.change_id).map(
                     |entry| {
                         let draft_dir = self.state_dir.join(&entry.draft_key);
-                        load_review_comments(&draft_dir).unwrap_or_default()
+                        load_review_comments(&draft_dir, &entry.pr).unwrap_or_default()
                     },
                 );
             let _ = replies.send(WatchReply::DraftsSynced {
@@ -470,7 +470,7 @@ impl WatchWorkerState {
                 draft_dir: self.state_dir.join(&entry.draft_key),
                 pr: entry.pr.clone(),
             };
-            let review_comments = load_review_comments(&ctx.draft_dir).unwrap_or_default();
+            let review_comments = load_review_comments(&ctx.draft_dir, &ctx.pr).unwrap_or_default();
             let cache_key = (entry.pr.number, entry.pr.head_sha.clone());
 
             if !force && let Some(cached_group) = self.review_cache.get(&cache_key).cloned() {
@@ -779,7 +779,7 @@ pub fn run(
 
     let (review_pr, review_comments) = match &review_ctx {
         Some(ctx) => {
-            let comments = load_review_comments(&ctx.draft_dir).unwrap_or_default();
+            let comments = load_review_comments(&ctx.draft_dir, &ctx.pr).unwrap_or_default();
             (Some(ctx.pr.clone()), comments)
         }
         None => (None, Vec::new()),
@@ -1207,7 +1207,8 @@ fn execute_action(
             app.index = refreshed;
             app.drafts = feedback::load_draft_map(feedback_dir);
             if let Some(ctx) = review_ctx {
-                app.review_comments = load_review_comments(&ctx.draft_dir).unwrap_or_default();
+                app.review_comments =
+                    load_review_comments(&ctx.draft_dir, &ctx.pr).unwrap_or_default();
             }
             app.rebuild_rows(None);
             Ok("Refreshed from GitHub.".into())
@@ -1375,14 +1376,17 @@ fn execute_action(
     }
 }
 
-fn load_review_comments(draft_dir: &Path) -> Result<Vec<Comment>> {
+fn load_review_comments(draft_dir: &Path, pr: &PullRequest) -> Result<Vec<Comment>> {
     let path = draft_dir.join("draft.json");
     if !path.is_file() {
         return Ok(Vec::new());
     }
     let bytes = fs::read(&path)?;
     let draft: Draft = serde_json::from_slice(&bytes)?;
-    Ok(draft.comments)
+    if !draft.pr.same_revision(pr) {
+        return Ok(Vec::new());
+    }
+    Ok(draft.pending_comments().to_vec())
 }
 
 fn build_title_bar(app: &AppState, title_area: Rect) -> (Line<'static>, Option<HitRegion>) {

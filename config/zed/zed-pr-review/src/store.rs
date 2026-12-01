@@ -52,17 +52,63 @@ impl Draft {
             self.attempt.is_none(),
             "A submission may already have reached GitHub. Run recover before editing, discarding, or submitting again"
         );
-        ensure!(
-            self.submitted.is_none(),
-            "This draft has already been submitted. Use discard to explicitly start another review"
-        );
         Ok(())
+    }
+
+    /// Pending comments that have not yet been submitted.
+    /// Legacy drafts saved before clearing on submit may still carry old comments alongside a receipt.
+    pub fn pending_comments(&self) -> &[Comment] {
+        if self.submitted.is_some() {
+            &[]
+        } else {
+            &self.comments
+        }
+    }
+
+    /// Return the submitted receipt only when it belongs to `pr`'s current revision.
+    pub fn submitted_for(&self, pr: &PullRequest) -> Option<&Receipt> {
+        if self.pr.same_revision(pr) {
+            self.submitted.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Prepare this draft in memory for a new review round on `pr`.
+    /// Rolling over a previously submitted draft does not write to disk until the caller saves.
+    pub fn prepare_for_review(&mut self, pr: &PullRequest) -> Result<()> {
+        self.editable()?;
+        if self.submitted.is_some() {
+            *self = Draft::new(pr.clone());
+            return Ok(());
+        }
+        if !self.pr.same_revision(pr) {
+            if self.comments.is_empty() && self.retry_history.is_empty() {
+                *self = Draft::new(pr.clone());
+                return Ok(());
+            }
+            self.check_revision(pr)?;
+        }
+        Ok(())
+    }
+
+    /// Record a verified GitHub receipt, archiving any submitted inline comments and clearing
+    /// pending state so follow-up review rounds start clean.
+    pub fn record_submitted(&mut self, store: &Store, receipt: Receipt) -> Result<()> {
+        self.submitted = Some(receipt);
+        self.attempt = None;
+        if !self.comments.is_empty() {
+            let _ = store.archive(self);
+        }
+        self.comments.clear();
+        self.retry_history.clear();
+        store.save(self)
     }
 
     pub fn check_revision(&self, pr: &PullRequest) -> Result<()> {
         ensure!(
             self.pr.same_revision(pr),
-            "The PR head, base, or identity has changed. Existing comments were kept. Inspect them with list, then discard explicitly and review the new revision"
+            "The PR head, base, or identity has changed. Existing comments were kept. Inspect them with list, then abandon the draft (ctrl-shift-x -> 1) or run discard to review the new revision"
         );
         Ok(())
     }
@@ -1206,13 +1252,20 @@ mod tests {
             previous_review_ids: vec![],
         });
         assert!(draft.editable().is_err());
+        assert!(draft.prepare_for_review(&pr()).is_err());
         draft.attempt = None;
         draft.submitted = Some(Receipt {
             id: 1,
             url: String::new(),
             state: "APPROVED".into(),
         });
-        assert!(draft.editable().is_err());
+        assert!(draft.editable().is_ok());
+        assert!(draft.submitted_for(&pr()).is_some());
+        assert!(draft.submitted_for(&updated).is_none());
+        assert!(draft.pending_comments().is_empty());
+        draft.prepare_for_review(&updated).unwrap();
+        assert!(draft.submitted.is_none());
+        assert!(draft.pr.same_revision(&updated));
     }
 
     #[test]

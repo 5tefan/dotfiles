@@ -57,10 +57,15 @@ const CHOICES: [(ReviewAction, &str, &str); 5] = [
 
 /// `None` dismisses the menu without abandoning anything. Only an explicit choice
 /// returns an action. The terminal is restored before the caller receives it.
-pub fn choose(pr_label: &str, pending_comments: usize) -> Result<Option<ReviewAction>> {
+pub fn choose(
+    pr_label: &str,
+    pending_comments: usize,
+    last_submitted: Option<&str>,
+) -> Result<Option<ReviewAction>> {
     let label = plain_status(pr_label);
+    let last_submitted = last_submitted.map(plain_status);
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        choose_terminal(&label, pending_comments)
+        choose_terminal(&label, pending_comments, last_submitted.as_deref())
     } else {
         // Use stdin's shared buffer, not a separate BufReader that could discard
         // input needed by the action after this one-line choice.
@@ -69,6 +74,7 @@ pub fn choose(pr_label: &str, pending_comments: usize) -> Result<Option<ReviewAc
             &mut io::stdout().lock(),
             &label,
             pending_comments,
+            last_submitted.as_deref(),
         )
     }
 }
@@ -78,9 +84,14 @@ fn choose_plain(
     output: &mut impl Write,
     label: &str,
     pending_comments: usize,
+    last_submitted: Option<&str>,
 ) -> Result<Option<ReviewAction>> {
     writeln!(output, "Finish PR review — {label}")?;
-    writeln!(output, "{}\n", pending_label(pending_comments))?;
+    writeln!(
+        output,
+        "{}\n",
+        pending_label(pending_comments, last_submitted)
+    )?;
     for (_, title, description) in CHOICES {
         writeln!(output, "{title}\n   {description}")?;
     }
@@ -101,10 +112,20 @@ fn choose_plain(
     }
 }
 
-fn choose_terminal(label: &str, pending_comments: usize) -> Result<Option<ReviewAction>> {
+fn choose_terminal(
+    label: &str,
+    pending_comments: usize,
+    last_submitted: Option<&str>,
+) -> Result<Option<ReviewAction>> {
     let screen = Screen::enter().context("Cannot enter the review menu")?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run(&mut terminal, &screen, label, pending_comments);
+    let result = run(
+        &mut terminal,
+        &screen,
+        label,
+        pending_comments,
+        last_submitted,
+    );
     let result = if screen.stopped.load(Ordering::Relaxed) {
         Ok(None)
     } else {
@@ -120,6 +141,7 @@ fn run(
     screen: &Screen,
     label: &str,
     pending_comments: usize,
+    last_submitted: Option<&str>,
 ) -> Result<Option<ReviewAction>> {
     terminal.clear()?;
     let mut menu = Menu::default();
@@ -129,7 +151,15 @@ fn run(
             return Ok(None);
         }
         if dirty {
-            terminal.draw(|frame| draw(frame, label, pending_comments, menu.selected))?;
+            terminal.draw(|frame| {
+                draw(
+                    frame,
+                    label,
+                    pending_comments,
+                    last_submitted,
+                    menu.selected,
+                )
+            })?;
             dirty = false;
         }
         if !event::poll(Duration::from_millis(50))? {
@@ -191,11 +221,15 @@ impl Menu {
     }
 }
 
-fn pending_label(count: usize) -> String {
-    format!(
+fn pending_label(count: usize, last_submitted: Option<&str>) -> String {
+    let base = format!(
         "{count} pending comment{}",
         if count == 1 { "" } else { "s" }
-    )
+    );
+    match last_submitted {
+        Some(state) if !state.is_empty() => format!("{base} · last submitted: {state}"),
+        _ => base,
+    }
 }
 
 fn centered(area: Rect) -> Rect {
@@ -209,7 +243,13 @@ fn centered(area: Rect) -> Rect {
     )
 }
 
-fn draw(frame: &mut Frame, label: &str, pending_comments: usize, selected: Option<usize>) {
+fn draw(
+    frame: &mut Frame,
+    label: &str,
+    pending_comments: usize,
+    last_submitted: Option<&str>,
+    selected: Option<usize>,
+) {
     let dialog = centered(frame.area());
     frame.render_widget(Clear, dialog);
     let block = Block::default()
@@ -234,7 +274,8 @@ fn draw(frame: &mut Frame, label: &str, pending_comments: usize, selected: Optio
         heading,
     );
     frame.render_widget(
-        Paragraph::new(pending_label(pending_comments)).alignment(Alignment::Center),
+        Paragraph::new(pending_label(pending_comments, last_submitted))
+            .alignment(Alignment::Center),
         pending,
     );
     let detailed = choices.height >= 10 && choices.width >= 60;
@@ -615,7 +656,7 @@ mod tests {
             let mut input = Cursor::new(format!(" {number} \r\nReview body\nAnother line\n"));
             let mut output = Vec::new();
             assert_eq!(
-                choose_plain(&mut input, &mut output, "PR #42", 2).unwrap(),
+                choose_plain(&mut input, &mut output, "PR #42", 2, None).unwrap(),
                 Some(action)
             );
             let mut remaining = String::new();
@@ -640,7 +681,7 @@ mod tests {
             };
             let mut input = Cursor::new(format!("{first}{following}"));
             assert_eq!(
-                choose_plain(&mut input, &mut Vec::new(), "PR", 0).unwrap(),
+                choose_plain(&mut input, &mut Vec::new(), "PR", 0, None).unwrap(),
                 None
             );
             let mut remaining = String::new();
@@ -653,7 +694,7 @@ mod tests {
     fn plain_invalid_choice_errors_without_retrying_or_echoing_input() {
         for first in ["0", "6", "approve", "1 2", "\u{1b}[31m"] {
             let mut input = Cursor::new(format!("{first}\n3\n"));
-            let error = choose_plain(&mut input, &mut Vec::new(), "PR", 1).unwrap_err();
+            let error = choose_plain(&mut input, &mut Vec::new(), "PR", 1, None).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 "Invalid review choice: enter 1–5 or leave blank; no action selected"
@@ -668,16 +709,22 @@ mod tests {
     fn rendering_is_centered_sanitized_and_safe_in_small_terminals() {
         let label = plain_status("PR #42: untrusted\n\r\t\u{1b}[31m title");
         assert!(!label.chars().any(char::is_control));
-        assert_eq!(pending_label(1), "1 pending comment");
+        assert_eq!(pending_label(1, None), "1 pending comment");
+        assert_eq!(
+            pending_label(0, Some("CHANGES_REQUESTED")),
+            "0 pending comments · last submitted: CHANGES_REQUESTED"
+        );
         assert_eq!(
             centered(Rect::new(2, 4, 120, 40)),
             Rect::new(22, 14, 80, 20)
         );
         for (width, height) in [(120, 40), (80, 20), (40, 12), (10, 4), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
-            terminal.draw(|frame| draw(frame, &label, 2, None)).unwrap();
             terminal
-                .draw(|frame| draw(frame, &label, 2, Some(3)))
+                .draw(|frame| draw(frame, &label, 2, None, None))
+                .unwrap();
+            terminal
+                .draw(|frame| draw(frame, &label, 2, Some("COMMENTED"), Some(3)))
                 .unwrap();
             if width >= 80 && height >= 20 {
                 let buffer = terminal.backend().buffer();

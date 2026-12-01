@@ -13,7 +13,7 @@ use tempfile::NamedTempFile;
 use crate::github::Client;
 use crate::model::{ChangedFile, PullRequest};
 use crate::stack::Stack;
-use crate::store::{Draft, draft_key};
+use crate::store::{Draft, Store, draft_key};
 
 pub const BOOKMARK_PREFIX: &str = "review/pr-";
 const META_VERSION: u32 = 1;
@@ -50,6 +50,7 @@ pub struct ReviewStatus {
     pub pr_url: String,
     pub expected_commit_id: String,
     pub pending_comments: usize,
+    pub stale_comments: usize,
     pub submitted_state: Option<String>,
 }
 
@@ -138,6 +139,7 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
             files,
         };
         write_json_atomic(&entry_path(state, pr.number), &entry)?;
+        reconcile_draft_on_refresh(state, pr)?;
         built.insert(pr.number, entry);
     }
 
@@ -255,15 +257,17 @@ pub fn status_map(state: &Path) -> HashMap<String, ReviewStatus> {
     let mut map = HashMap::with_capacity(entries.len());
     for entry in entries {
         let draft_file = state.join(&entry.draft_key).join("draft.json");
-        let (pending_comments, submitted_state) = match fs::read(&draft_file)
+        let (pending_comments, stale_comments, submitted_state) = match fs::read(&draft_file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Draft>(&bytes).ok())
         {
-            Some(draft) => (
-                draft.comments.len(),
+            Some(draft) if draft.pr.same_revision(&entry.pr) => (
+                draft.pending_comments().len(),
+                0,
                 draft.submitted.map(|receipt| receipt.state),
             ),
-            None => (0, None),
+            Some(draft) => (0, draft.pending_comments().len(), None),
+            None => (0, 0, None),
         };
         map.insert(
             entry.change_id,
@@ -272,11 +276,52 @@ pub fn status_map(state: &Path) -> HashMap<String, ReviewStatus> {
                 pr_url: entry.pr.url,
                 expected_commit_id: entry.commit_id,
                 pending_comments,
+                stale_comments,
                 submitted_state,
             },
         );
     }
     map
+}
+
+fn reconcile_draft_on_refresh(state: &Path, pr: &PullRequest) -> Result<()> {
+    let draft_file = state.join(draft_key(pr)).join("draft.json");
+    if !draft_file.is_file() {
+        return Ok(());
+    }
+    let store = Store::open(state, pr)?;
+    let Some(draft) = store.load()? else {
+        return Ok(());
+    };
+    if draft.attempt.is_some() {
+        println!(
+            "Warning: PR #{} has an uncertain submission attempt; run `zed-pr-review recover`.",
+            pr.number
+        );
+        return Ok(());
+    }
+    if draft.pr.same_revision(pr) {
+        return Ok(());
+    }
+    if let Some(receipt) = &draft.submitted {
+        let _ = store.archive(&draft);
+        store.clear()?;
+        println!(
+            "PR #{} updated; archived previous {} review.",
+            pr.number, receipt.state
+        );
+    } else if draft.comments.is_empty() && draft.retry_history.is_empty() {
+        store.clear()?;
+    } else {
+        let count = draft.comments.len();
+        println!(
+            "Warning: PR #{} updated on GitHub; {} unsubmitted local comment{} from the previous revision were kept.",
+            pr.number,
+            count,
+            if count == 1 { "" } else { "s" }
+        );
+    }
+    Ok(())
 }
 
 pub fn current_revision(root: &Path) -> Result<CurrentRevision> {
