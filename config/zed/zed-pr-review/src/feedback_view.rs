@@ -27,9 +27,10 @@ use ratatui::{Frame, Terminal};
 
 use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedGroup, IndexedThread};
 use crate::github::Client;
-use crate::log_view::{Screen, plain_status};
+use crate::log_data::is_valid_pr_url;
+use crate::log_view::{Screen, open_url_in_browser, plain_status};
 use crate::message::review_summary;
-use crate::model::{Comment, PullRequest};
+use crate::model::{Comment, PrLink, PullRequest};
 use crate::push;
 use crate::review_stack;
 use crate::store::{Draft, Store};
@@ -79,11 +80,12 @@ struct HitRegion {
     action: HitAction,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum HitAction {
     SelectRow(usize),
     ToggleRowResolve(usize),
     OpenSnippetLine(u32),
+    OpenPr(PrLink),
     Trigger(PendingAction),
 }
 
@@ -1132,13 +1134,13 @@ fn handle_click(
             && row >= region.rect.y
             && row < region.rect.y.saturating_add(region.rect.height)
         {
-            match region.action {
+            match &region.action {
                 HitAction::SelectRow(idx) => {
-                    app.selected_row = Some(idx);
+                    app.selected_row = Some(*idx);
                     app.clamp_focus();
                 }
                 HitAction::ToggleRowResolve(idx) => {
-                    app.selected_row = Some(idx);
+                    app.selected_row = Some(*idx);
                     app.clamp_focus();
                     *pending = Some(PendingAction::ToggleResolve);
                 }
@@ -1146,11 +1148,17 @@ fn handle_click(
                     app.focus = FocusTarget::Snippet;
                     *pending = Some(PendingAction::OpenCode {
                         checkout: false,
-                        line_override: Some(line),
+                        line_override: Some(*line),
                     });
                 }
+                HitAction::OpenPr(link) => {
+                    app.status = match open_url_in_browser(&link.url) {
+                        Ok(()) => format!("Opened PR #{} in browser.", link.number),
+                        Err(error) => format!("Cannot open PR #{}: {error:#}", link.number),
+                    };
+                }
                 HitAction::Trigger(action) => {
-                    *pending = Some(action);
+                    *pending = Some(*action);
                 }
             }
             return;
@@ -1377,6 +1385,116 @@ fn load_review_comments(draft_dir: &Path) -> Result<Vec<Comment>> {
     Ok(draft.comments)
 }
 
+fn build_title_bar(app: &AppState, title_area: Rect) -> (Line<'static>, Option<HitRegion>) {
+    let staged_replies = app
+        .drafts
+        .values()
+        .filter(|d| {
+            d.reply_body
+                .as_deref()
+                .is_some_and(|b| !b.trim().is_empty())
+        })
+        .count();
+    let staged_resolves = app.drafts.values().filter(|d| d.resolve).count();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+
+    let pr_title = if let Some(ref pr) = app.review_pr {
+        Some((
+            " PR Review ",
+            PrLink {
+                number: pr.number,
+                url: pr.url.clone(),
+            },
+            format!(
+                " · {} staged comment{}, {} repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+                app.review_comments.len(),
+                if app.review_comments.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                staged_replies,
+                if staged_replies == 1 { "y" } else { "ies" },
+                staged_resolves,
+                if staged_resolves == 1 { "" } else { "s" },
+            ),
+        ))
+    } else if !app.show_whole_stack
+        && app.current_change_id.is_some()
+        && let Some(group) = app.active_group()
+    {
+        Some((
+            " PR ",
+            PrLink {
+                number: group.pr_number,
+                url: group.pr_url.clone(),
+            },
+            format!(
+                " ({}) · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+                plain_status(&group.bookmark),
+                staged_replies,
+                if staged_replies == 1 { "y" } else { "ies" },
+                staged_resolves,
+                if staged_resolves == 1 { "" } else { "s" },
+            ),
+        ))
+    } else {
+        None
+    };
+
+    if let Some((prefix, link, suffix)) = pr_title {
+        let badge = format!("#{}", link.number);
+        let clickable = is_valid_pr_url(&link.url);
+        let badge_style = if clickable {
+            bold.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED)
+        } else {
+            bold
+        };
+        let line = Line::from(vec![
+            Span::styled(prefix, bold),
+            Span::styled(badge.clone(), badge_style),
+            Span::styled(suffix, bold),
+        ]);
+        let hit = if clickable {
+            let x = title_area.x.saturating_add(prefix.len() as u16);
+            let max_w = title_area
+                .x
+                .saturating_add(title_area.width)
+                .saturating_sub(x);
+            let width = (badge.len() as u16).min(max_w);
+            (width > 0).then(|| HitRegion {
+                rect: Rect::new(x, title_area.y, width, 1),
+                action: HitAction::OpenPr(link),
+            })
+        } else {
+            None
+        };
+        return (line, hit);
+    }
+
+    let title = if !app.show_whole_stack
+        && let Some(ref cid) = app.current_change_id
+    {
+        format!(
+            " No open PR for @ ({}) · {} staged repl{}, {} resolve{} ",
+            short_change_id(cid),
+            staged_replies,
+            if staged_replies == 1 { "y" } else { "ies" },
+            staged_resolves,
+            if staged_resolves == 1 { "" } else { "s" },
+        )
+    } else {
+        format!(
+            " Stack Feedback · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+            staged_replies,
+            if staged_replies == 1 { "y" } else { "ies" },
+            staged_resolves,
+            if staged_resolves == 1 { "" } else { "s" },
+        )
+    };
+    (Line::styled(title, bold), None)
+}
+
 fn draw(frame: &mut Frame, client: &Client, app: &mut AppState, hit_regions: &mut Vec<HitRegion>) {
     let area = frame.area();
     if area.height < 4 || area.width < 16 {
@@ -1391,67 +1509,11 @@ fn draw(frame: &mut Frame, client: &Client, app: &mut AppState, hit_regions: &mu
     ])
     .areas(area);
 
-    let staged_replies = app
-        .drafts
-        .values()
-        .filter(|d| {
-            d.reply_body
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty())
-        })
-        .count();
-    let staged_resolves = app.drafts.values().filter(|d| d.resolve).count();
-    let title = if let Some(ref pr) = app.review_pr {
-        format!(
-            " PR Review #{} · {} staged comment{}, {} repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
-            pr.number,
-            app.review_comments.len(),
-            if app.review_comments.len() == 1 {
-                ""
-            } else {
-                "s"
-            },
-            staged_replies,
-            if staged_replies == 1 { "y" } else { "ies" },
-            staged_resolves,
-            if staged_resolves == 1 { "" } else { "s" },
-        )
-    } else if !app.show_whole_stack
-        && let Some(ref cid) = app.current_change_id
-    {
-        if let Some(group) = app.active_group() {
-            format!(
-                " PR #{} ({}) · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
-                group.pr_number,
-                plain_status(&group.bookmark),
-                staged_replies,
-                if staged_replies == 1 { "y" } else { "ies" },
-                staged_resolves,
-                if staged_resolves == 1 { "" } else { "s" },
-            )
-        } else {
-            format!(
-                " No open PR for @ ({}) · {} staged repl{}, {} resolve{} ",
-                short_change_id(cid),
-                staged_replies,
-                if staged_replies == 1 { "y" } else { "ies" },
-                staged_resolves,
-                if staged_resolves == 1 { "" } else { "s" },
-            )
-        }
-    } else {
-        format!(
-            " Stack Feedback · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
-            staged_replies,
-            if staged_replies == 1 { "y" } else { "ies" },
-            staged_resolves,
-            if staged_resolves == 1 { "" } else { "s" },
-        )
-    };
-    frame.render_widget(
-        Paragraph::new(title).style(Style::default().add_modifier(Modifier::BOLD)),
-        title_area,
-    );
+    let (title_line, title_hit) = build_title_bar(app, title_area);
+    frame.render_widget(Paragraph::new(title_line), title_area);
+    if let Some(hit) = title_hit {
+        hit_regions.push(hit);
+    }
 
     let [list_area, detail_area] = if body_area.width >= 90 {
         Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
@@ -2558,5 +2620,83 @@ mod tests {
         assert!(app.active_group().is_none());
         assert!(app.rows.is_empty());
         assert!(app.selected().is_none());
+    }
+
+    #[test]
+    fn title_bar_exposes_clickable_pr_number_in_review_and_own_pr_modes() {
+        let area = Rect::new(0, 0, 120, 1);
+
+        // Own PR mode: " PR " (4 chars) + "#10" (3 chars) at x=4..7.
+        let own_app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            None,
+            Vec::new(),
+            Some("chg1".into()),
+            false,
+        );
+        let (line, hit) = build_title_bar(&own_app, area);
+        assert_eq!(line.spans[1].content.as_ref(), "#10");
+        assert!(
+            line.spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        let hit = hit.expect("own PR title should have clickable #10");
+        assert_eq!(hit.rect, Rect::new(4, 0, 3, 1));
+        assert_eq!(
+            hit.action,
+            HitAction::OpenPr(PrLink {
+                number: 10,
+                url: "https://github.com/org/repo/pull/10".into(),
+            })
+        );
+
+        // Review mode: " PR Review " (11 chars) + "#42" (3 chars) at x=11..14.
+        let pr = PullRequest {
+            host: "github.com".into(),
+            repo: "org/repo".into(),
+            number: 42,
+            url: "https://github.com/org/repo/pull/42".into(),
+            title: "Test PR".into(),
+            head_sha: "a".repeat(40),
+            base_sha: "b".repeat(40),
+            head_repo: "org/repo".into(),
+            head_ref: "feat".into(),
+            author: "alice".into(),
+            reviewer: "bob".into(),
+        };
+        let review_app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            Some(pr),
+            Vec::new(),
+            Some("chg1".into()),
+            false,
+        );
+        let (line, hit) = build_title_bar(&review_app, area);
+        assert_eq!(line.spans[1].content.as_ref(), "#42");
+        assert!(
+            line.spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
+        let hit = hit.expect("review title should have clickable #42");
+        assert_eq!(hit.rect, Rect::new(11, 0, 3, 1));
+        assert_eq!(
+            hit.action,
+            HitAction::OpenPr(PrLink {
+                number: 42,
+                url: "https://github.com/org/repo/pull/42".into(),
+            })
+        );
+
+        // Whole-stack mode has no single PR link in the title bar.
+        let mut stack_app = own_app;
+        stack_app.show_whole_stack = true;
+        let (_, hit) = build_title_bar(&stack_app, area);
+        assert!(hit.is_none());
     }
 }

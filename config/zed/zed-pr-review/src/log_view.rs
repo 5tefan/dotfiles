@@ -3,12 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
+use std::ops::Range;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -30,12 +32,28 @@ use unicode_width::UnicodeWidthStr;
 use crate::ci_status::{self, CiBadge, CiRequest};
 use crate::feedback::{self, ThreadBadgeRequest};
 use crate::log_data::{self, Revision, RevisionSpan, Snapshot};
+use crate::model::PrLink;
 
 const REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrLinkSpan {
+    row: usize,
+    columns: Range<usize>,
+    link: PrLink,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HitTarget {
+    Revision(Revision),
+    PrLink(PrLink),
+}
 
 #[derive(Default)]
 struct View {
     snapshot: Option<Snapshot>,
+    ci_pr_links: HashMap<String, PrLink>,
+    pr_link_spans: Vec<PrLinkSpan>,
     top: usize,
     left: usize,
     height: usize,
@@ -100,9 +118,53 @@ impl View {
                 .map(|span| span.revision.clone())
         });
         self.snapshot = Some(snapshot);
+        self.rebuild_pr_link_spans();
         self.clamp();
         if moved {
             self.show_current();
+        }
+    }
+
+    fn set_ci_pr_links(&mut self, links: HashMap<String, PrLink>) {
+        self.ci_pr_links = links;
+        self.rebuild_pr_link_spans();
+        self.clamp();
+    }
+
+    fn pr_link_for(&self, revision: &Revision) -> Option<&PrLink> {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.pr_links.get(&revision.change_id))
+            .or_else(|| {
+                (!revision.immutable)
+                    .then(|| self.ci_pr_links.get(&revision.commit_id))
+                    .flatten()
+            })
+    }
+
+    fn rebuild_pr_link_spans(&mut self) {
+        self.pr_link_spans.clear();
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let mut linked_rows = HashSet::new();
+        for span in &snapshot.revisions {
+            if !linked_rows.insert(span.row) {
+                continue;
+            }
+            let Some(link) = self.pr_link_for(&span.revision).cloned() else {
+                continue;
+            };
+            let Some(line) = snapshot.lines.get(span.row) else {
+                continue;
+            };
+            let start = line.width() + 1;
+            let width = format!("#{}", link.number).width();
+            self.pr_link_spans.push(PrLinkSpan {
+                row: span.row,
+                columns: start..start + width,
+                link,
+            });
         }
     }
 
@@ -120,7 +182,14 @@ impl View {
             self.top = self
                 .top
                 .min(snapshot.lines.len().saturating_sub(self.height));
-            let width = snapshot.lines.iter().map(Line::width).max().unwrap_or(0);
+            let base_width = snapshot.lines.iter().map(Line::width).max().unwrap_or(0);
+            let pr_width = self
+                .pr_link_spans
+                .iter()
+                .map(|span| span.columns.end)
+                .max()
+                .unwrap_or(0);
+            let width = base_width.max(pr_width);
             self.left = self.left.min(width.saturating_sub(self.width));
         }
     }
@@ -206,28 +275,35 @@ impl View {
         self.clamp();
     }
 
-    fn hit(&self, row: usize, column: usize) -> Option<Revision> {
+    fn hit(&self, row: usize, column: usize) -> Option<HitTarget> {
         if row >= self.height || column >= self.width {
             return None;
         }
-        self.snapshot.as_ref()?.revisions.iter().find_map(|span| {
-            (span.row == row + self.top && span.columns.contains(&(column + self.left)))
-                .then(|| span.revision.clone())
+        let doc_row = row + self.top;
+        let doc_col = column + self.left;
+        if let Some(revision) = self.snapshot.as_ref()?.revisions.iter().find_map(|span| {
+            (span.row == doc_row && span.columns.contains(&doc_col)).then(|| span.revision.clone())
+        }) {
+            return Some(HitTarget::Revision(revision));
+        }
+        self.pr_link_spans.iter().find_map(|span| {
+            (span.row == doc_row && span.columns.contains(&doc_col))
+                .then(|| HitTarget::PrLink(span.link.clone()))
         })
     }
 }
 
 #[derive(Default)]
 struct Click {
-    pressed: Option<(u16, u16, Revision)>,
+    pressed: Option<(u16, u16, HitTarget)>,
 }
 
 impl Click {
-    fn press(&mut self, x: u16, y: u16, target: Option<Revision>) {
-        self.pressed = target.map(|revision| (x, y, revision));
+    fn press(&mut self, x: u16, y: u16, target: Option<HitTarget>) {
+        self.pressed = target.map(|hit| (x, y, hit));
     }
 
-    fn release(&mut self, x: u16, y: u16, target: Option<Revision>) -> Option<Revision> {
+    fn release(&mut self, x: u16, y: u16, target: Option<HitTarget>) -> Option<HitTarget> {
         let (old_x, old_y, old) = self.pressed.take()?;
         let target = target?;
         (x == old_x && y == old_y && target == old).then_some(target)
@@ -349,6 +425,15 @@ fn draw(
             Rect::new(area.x, area.y, area.width, area.height.min(1)));
         if let Some(snapshot) = &view.snapshot {
             let mut lines: Vec<_> = snapshot.lines.iter().skip(view.top).take(view.height).cloned().collect();
+            for pr_span in &view.pr_link_spans {
+                if pr_span.row < view.top || pr_span.row >= view.top + view.height {
+                    continue;
+                }
+                if let Some(line) = lines.get_mut(pr_span.row - view.top) {
+                    line.spans.push(ratatui::text::Span::raw(" "));
+                    line.spans.push(log_data::format_pr_badge(pr_span.link.number));
+                }
+            }
             if !ci_badges.is_empty() || !thread_badges.is_empty() {
                 let mut badged_rows = HashSet::new();
                 for span in &snapshot.revisions {
@@ -398,12 +483,49 @@ fn draw(
                 Rect::new(area.x, area.y + area.height - 2, area.width, 1));
         }
         if area.height >= 3 {
-            frame.render_widget(Paragraph::new("Click ID: edit · j/k/wheel: scroll · Tab/Enter: select/edit · @: current · r: refresh · q: quit")
+            frame.render_widget(Paragraph::new("Click ID: edit · Click #PR / o: open PR · j/k/wheel: scroll · Tab/Enter: select/edit · @: current · r: refresh · q: quit")
                 .style(Style::default().fg(Color::DarkGray)),
                 Rect::new(area.x, area.y + area.height - 1, area.width, 1));
         }
     })?;
     Ok(body)
+}
+
+pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
+    ensure!(
+        log_data::is_valid_pr_url(url),
+        "Refusing to open invalid PR URL"
+    );
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        cmd
+    };
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Failed to launch browser opener")?;
+    let _ = std::thread::Builder::new()
+        .name("open-url".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Requires a terminal on stdin and stdout. The caller retains one-shot output
@@ -433,9 +555,13 @@ pub fn run(root: &Path) -> Result<()> {
             let mut disconnected = false;
             loop {
                 match ci.replies.try_recv() {
-                    Ok(badges) => {
-                        if badges != ci_badges {
-                            ci_badges = badges;
+                    Ok(ci_snapshot) => {
+                        if ci_snapshot.badges != ci_badges {
+                            ci_badges = ci_snapshot.badges;
+                            dirty = true;
+                        }
+                        if ci_snapshot.pr_links != view.ci_pr_links {
+                            view.set_ci_pr_links(ci_snapshot.pr_links);
                             dirty = true;
                         }
                     }
@@ -559,6 +685,7 @@ pub fn run(root: &Path) -> Result<()> {
         }
         let event = event::read()?;
         let mut target = None;
+        let mut open_link = None;
         match event {
             Event::Resize(_, _) => {
                 click.pressed = None;
@@ -593,6 +720,18 @@ pub fn run(root: &Path) -> Result<()> {
                     KeyCode::BackTab => view.select(true),
                     KeyCode::Char('@') => view.show_current(),
                     KeyCode::Char('r') => next_refresh = Instant::now(),
+                    KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
+                        let rev = view
+                            .selected
+                            .as_ref()
+                            .or_else(|| view.current().map(|s| &s.revision));
+                        match rev.and_then(|r| view.pr_link_for(r).cloned()) {
+                            Some(link) => open_link = Some(link),
+                            None => {
+                                status = "No PR associated with the selected revision.".into();
+                            }
+                        }
+                    }
                     KeyCode::Enter if key.kind == KeyEventKind::Press => {
                         target = view.selected.clone()
                     }
@@ -614,7 +753,11 @@ pub fn run(root: &Path) -> Result<()> {
                         click.press(mouse.column, mouse.row, hit)
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        target = click.release(mouse.column, mouse.row, hit)
+                        match click.release(mouse.column, mouse.row, hit) {
+                            Some(HitTarget::Revision(rev)) => target = Some(rev),
+                            Some(HitTarget::PrLink(link)) => open_link = Some(link),
+                            None => {}
+                        }
                     }
                     MouseEventKind::Drag(_) => click.pressed = None,
                     MouseEventKind::ScrollUp if inside => {
@@ -641,6 +784,13 @@ pub fn run(root: &Path) -> Result<()> {
                 }
             }
             _ => {}
+        }
+        if let Some(link) = open_link.filter(|_| !quit) {
+            dirty = true;
+            status = match open_url_in_browser(&link.url) {
+                Ok(()) => format!("Opened PR #{} in browser.", link.number),
+                Err(error) => format!("Cannot open PR #{}: {error:#}", link.number),
+            };
         }
         if let Some(target) = target.filter(|_| !editing && pending.is_none() && !quit) {
             view.selected = Some(target.clone());
@@ -692,6 +842,7 @@ mod tests {
                     },
                 })
                 .collect(),
+            pr_links: HashMap::new(),
         }
     }
 
@@ -763,7 +914,12 @@ mod tests {
         v.top = 10;
         v.apply(snapshot(&[0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12], 0));
         assert_eq!(v.top, 10);
-        assert_eq!(v.hit(0, 2).unwrap().change_id, "6");
+        assert_eq!(
+            v.hit(0, 2),
+            Some(HitTarget::Revision(
+                v.snapshot.as_ref().unwrap().revisions[5].revision.clone()
+            ))
+        );
     }
 
     #[test]
@@ -784,7 +940,12 @@ mod tests {
         v.apply(snapshot(&(0..20).collect::<Vec<_>>(), 0));
         v.top = 4;
         v.left = 4;
-        assert_eq!(v.hit(0, 0).unwrap().change_id, "2");
+        assert_eq!(
+            v.hit(0, 0),
+            Some(HitTarget::Revision(
+                v.snapshot.as_ref().unwrap().revisions[2].revision.clone()
+            ))
+        );
         assert!(v.hit(0, 6).is_none());
         assert!(v.hit(1, 0).is_none());
         assert!(v.hit(v.height, 0).is_none());
@@ -792,15 +953,19 @@ mod tests {
 
     #[test]
     fn click_requires_press_and_release_on_same_unchanged_id() {
-        let target = snapshot(&[1], 1).revisions[0].revision.clone();
+        let target = HitTarget::Revision(snapshot(&[1], 1).revisions[0].revision.clone());
         let mut click = Click::default();
         assert!(click.release(3, 4, Some(target.clone())).is_none());
         click.press(3, 4, Some(target.clone()));
         assert!(click.release(4, 4, Some(target.clone())).is_none());
         click.press(3, 4, Some(target.clone()));
-        let mut changed = target.clone();
-        changed.commit_id = "new-content".into();
-        assert!(click.release(3, 4, Some(changed)).is_none());
+        let mut changed_rev = snapshot(&[1], 1).revisions[0].revision.clone();
+        changed_rev.commit_id = "new-content".into();
+        assert!(
+            click
+                .release(3, 4, Some(HitTarget::Revision(changed_rev)))
+                .is_none()
+        );
         click.press(3, 4, Some(target.clone()));
         assert_eq!(click.release(3, 4, Some(target.clone())), Some(target));
     }
@@ -877,5 +1042,61 @@ mod tests {
         v.resize(1, 1);
         v.apply(snapshot(&[0, 1, 2], 2));
         assert_eq!(v.top, 4);
+    }
+
+    #[test]
+    fn pr_link_hit_testing_precedence_and_horizontal_scroll() {
+        let mut v = view();
+        let mut snap = snapshot(&[0, 1, 2], 0);
+        // Make revision 2 immutable (like main@origin).
+        snap.revisions[2].revision.immutable = true;
+        let review_link = PrLink {
+            number: 42,
+            url: "https://github.com/org/repo/pull/42".into(),
+        };
+        snap.pr_links.insert("0".into(), review_link.clone());
+        v.apply(snap);
+
+        // Line 0 is "o change 0" (width 10), so " #42" puts "#42" at columns 11..14.
+        assert!(v.hit(0, 10).is_none());
+        assert_eq!(v.hit(0, 11), Some(HitTarget::PrLink(review_link.clone())));
+        assert_eq!(v.hit(0, 13), Some(HitTarget::PrLink(review_link.clone())));
+        assert!(v.hit(0, 14).is_none());
+
+        // Add CI PR links for all three commits:
+        // - commit-0 should still prefer the review-stack link (#42)
+        // - commit-1 (mutable) should get the CI PR link (#99)
+        // - commit-2 (immutable) should not get a CI PR link
+        let own_link = PrLink {
+            number: 99,
+            url: "https://github.com/org/repo/pull/99".into(),
+        };
+        v.set_ci_pr_links(HashMap::from([
+            (
+                "commit-0".into(),
+                PrLink {
+                    number: 777,
+                    url: "https://github.com/org/repo/pull/777".into(),
+                },
+            ),
+            ("commit-1".into(), own_link.clone()),
+            (
+                "commit-2".into(),
+                PrLink {
+                    number: 1,
+                    url: "https://github.com/org/repo/pull/1".into(),
+                },
+            ),
+        ]));
+
+        assert_eq!(v.hit(0, 11), Some(HitTarget::PrLink(review_link)));
+        assert_eq!(v.hit(2, 11), Some(HitTarget::PrLink(own_link.clone())));
+        assert!(v.hit(4, 11).is_none());
+
+        // Narrow viewport still allows horizontal scrolling all the way to the PR link.
+        v.resize(12, 6);
+        v.scroll(0, 20);
+        assert_eq!(v.left, 2);
+        assert_eq!(v.hit(2, 9), Some(HitTarget::PrLink(own_link)));
     }
 }

@@ -28,6 +28,7 @@ use vte::{Params, Perform};
 
 use crate::ci_status::CiBadge;
 use crate::github::workspace_git_dir;
+use crate::model::PrLink;
 use crate::review_stack::{ReviewStatus, status_map};
 use crate::store::{Store, prepare_directory};
 
@@ -55,6 +56,8 @@ pub struct Snapshot {
     /// Includes immutable revisions and each visible occurrence of an ID.
     /// Use `revision.change_id` for anchors; `commit_id` changes after snapshots.
     pub revisions: Vec<RevisionSpan>,
+    /// PR links known locally from the active review stack, keyed by `change_id`.
+    pub pr_links: HashMap<String, PrLink>,
 }
 
 const CHANGE_ALIAS: &str = "format_short_change_id_with_change_offset(commit)";
@@ -105,6 +108,17 @@ fn attach_review_badges(snapshot: &mut Snapshot, statuses: &HashMap<String, Revi
     if statuses.is_empty() {
         return;
     }
+    for (change_id, status) in statuses {
+        if is_valid_pr_url(&status.pr_url) {
+            snapshot.pr_links.insert(
+                change_id.clone(),
+                PrLink {
+                    number: status.pr_number,
+                    url: status.pr_url.clone(),
+                },
+            );
+        }
+    }
     let mut annotated_rows = HashSet::new();
     for span in &snapshot.revisions {
         if !annotated_rows.insert(span.row) {
@@ -151,6 +165,21 @@ fn format_review_badge(revision: &Revision, status: &ReviewStatus) -> Option<Spa
         ));
     }
     None
+}
+
+pub fn is_valid_pr_url(url: &str) -> bool {
+    url.starts_with("https://")
+        && url.len() > "https://".len()
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub fn format_pr_badge(pr_number: u64) -> Span<'static> {
+    Span::styled(
+        format!("#{pr_number}"),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::UNDERLINED),
+    )
 }
 
 pub fn format_ci_badge(badge: CiBadge) -> Span<'static> {
@@ -410,6 +439,7 @@ impl Default for LogParser {
             snapshot: Snapshot {
                 lines: Vec::new(),
                 revisions: Vec::new(),
+                pr_links: HashMap::new(),
             },
             text: String::new(),
             buffer: String::new(),
@@ -1153,6 +1183,7 @@ mod tests {
                 rev_pending.change_id.clone(),
                 ReviewStatus {
                     pr_number: 122,
+                    pr_url: "https://github.com/org/repo/pull/122".into(),
                     expected_commit_id: rev_pending.commit_id.clone(),
                     pending_comments: 2,
                     submitted_state: None,
@@ -1162,6 +1193,7 @@ mod tests {
                 rev_approved.change_id.clone(),
                 ReviewStatus {
                     pr_number: 121,
+                    pr_url: "https://github.com/org/repo/pull/121".into(),
                     expected_commit_id: rev_approved.commit_id.clone(),
                     pending_comments: 1,
                     submitted_state: Some("APPROVED".into()),
@@ -1171,6 +1203,7 @@ mod tests {
                 rev_modified.change_id.clone(),
                 ReviewStatus {
                     pr_number: 123,
+                    pr_url: "https://github.com/org/repo/pull/123".into(),
                     expected_commit_id: "f".repeat(40),
                     pending_comments: 1,
                     submitted_state: None,
@@ -1182,6 +1215,27 @@ mod tests {
         assert!(lines[0].ends_with("[! modified]"));
         assert!(lines[1].ends_with("[2 pending]"));
         assert!(lines[2].ends_with("[✓ approved]"));
+        assert_eq!(
+            snapshot.pr_links.get(&rev_pending.change_id),
+            Some(&PrLink {
+                number: 122,
+                url: "https://github.com/org/repo/pull/122".into(),
+            })
+        );
+        assert_eq!(
+            snapshot.pr_links.get(&rev_approved.change_id),
+            Some(&PrLink {
+                number: 121,
+                url: "https://github.com/org/repo/pull/121".into(),
+            })
+        );
+        assert_eq!(
+            snapshot.pr_links.get(&rev_modified.change_id),
+            Some(&PrLink {
+                number: 123,
+                url: "https://github.com/org/repo/pull/123".into(),
+            })
+        );
     }
 
     #[test]
@@ -1197,5 +1251,20 @@ mod tests {
         let required = format_ci_badge(CiBadge::RequiredFailed);
         assert_eq!(required.content.as_ref(), "✗");
         assert_eq!(required.style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn pr_badge_and_url_validation() {
+        let badge = format_pr_badge(42);
+        assert_eq!(badge.content.as_ref(), "#42");
+        assert_eq!(badge.style.fg, Some(Color::Cyan));
+        assert!(badge.style.add_modifier.contains(Modifier::UNDERLINED));
+
+        assert!(is_valid_pr_url("https://github.com/org/repo/pull/42"));
+        assert!(!is_valid_pr_url("http://github.com/org/repo/pull/42"));
+        assert!(!is_valid_pr_url("file:///etc/passwd"));
+        assert!(!is_valid_pr_url("https://"));
+        assert!(!is_valid_pr_url("https://github.com/org/repo/pull/42\n"));
+        assert!(!is_valid_pr_url("https://github.com/org/repo/pull/42 foo"));
     }
 }

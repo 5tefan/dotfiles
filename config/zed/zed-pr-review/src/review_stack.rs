@@ -47,6 +47,7 @@ pub struct CurrentRevision {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewStatus {
     pub pr_number: u64,
+    pub pr_url: String,
     pub expected_commit_id: String,
     pub pending_comments: usize,
     pub submitted_state: Option<String>,
@@ -268,6 +269,7 @@ pub fn status_map(state: &Path) -> HashMap<String, ReviewStatus> {
             entry.change_id,
             ReviewStatus {
                 pr_number: entry.pr.number,
+                pr_url: entry.pr.url,
                 expected_commit_id: entry.commit_id,
                 pending_comments,
                 submitted_state,

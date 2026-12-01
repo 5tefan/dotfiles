@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use crate::github::{self, Client};
+use crate::model::PrLink;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(25);
 const MAX_COMMITS_PER_QUERY: usize = 25;
@@ -55,6 +56,7 @@ pub struct CheckInfo {
 pub struct CommitCiState {
     pub commit_sha: String,
     pub pr_number: Option<u64>,
+    pub open_pr: Option<PrLink>,
     pub checks: Vec<CheckInfo>,
     pub badge: Option<CiBadge>,
 }
@@ -94,9 +96,15 @@ pub enum CiRequest {
     UpdateCommits(Vec<String>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CiSnapshot {
+    pub badges: HashMap<String, CiBadge>,
+    pub pr_links: HashMap<String, PrLink>,
+}
+
 pub struct CiHandle {
     pub requests: mpsc::Sender<CiRequest>,
-    pub replies: mpsc::Receiver<HashMap<String, CiBadge>>,
+    pub replies: mpsc::Receiver<CiSnapshot>,
 }
 
 /// Spawn the dedicated background CI worker. Returns `None` only if thread
@@ -119,7 +127,7 @@ struct WorkerState {
     badge_cache: HashMap<(String, String), CommitCiState>,
     pr_cache: HashMap<(String, String), u64>,
     synced_workspaces: HashMap<String, SyncFingerprint>,
-    last_sent_badges: HashMap<String, CiBadge>,
+    last_sent: CiSnapshot,
     last_poll: Option<Instant>,
 }
 
@@ -132,17 +140,13 @@ impl WorkerState {
             badge_cache: HashMap::new(),
             pr_cache: HashMap::new(),
             synced_workspaces: HashMap::new(),
-            last_sent_badges: HashMap::new(),
+            last_sent: CiSnapshot::default(),
             last_poll: None,
         }
     }
 }
 
-fn run_worker(
-    root: &Path,
-    jobs: mpsc::Receiver<CiRequest>,
-    results: mpsc::Sender<HashMap<String, CiBadge>>,
-) {
+fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sender<CiSnapshot>) {
     let mut state = WorkerState::new();
     loop {
         let timeout = match state.last_poll {
@@ -233,21 +237,24 @@ fn run_worker(
 fn send_visible_badges(
     state: &mut WorkerState,
     pushed_visible: &BTreeSet<String>,
-    results: &mpsc::Sender<HashMap<String, CiBadge>>,
+    results: &mpsc::Sender<CiSnapshot>,
 ) -> bool {
-    let mut badges = HashMap::new();
+    let mut snapshot = CiSnapshot::default();
     if let Some(client) = &state.client {
         for sha in pushed_visible {
-            if let Some(ci) = state.badge_cache.get(&(client.repo.clone(), sha.clone()))
-                && let Some(badge) = ci.badge
-            {
-                badges.insert(sha.clone(), badge);
+            if let Some(ci) = state.badge_cache.get(&(client.repo.clone(), sha.clone())) {
+                if let Some(badge) = ci.badge {
+                    snapshot.badges.insert(sha.clone(), badge);
+                }
+                if let Some(pr) = &ci.open_pr {
+                    snapshot.pr_links.insert(sha.clone(), pr.clone());
+                }
             }
         }
     }
-    if badges != state.last_sent_badges {
-        state.last_sent_badges = badges.clone();
-        if results.send(badges).is_err() {
+    if snapshot != state.last_sent {
+        state.last_sent = snapshot.clone();
+        if results.send(snapshot).is_err() {
             return false;
         }
     }
@@ -387,7 +394,7 @@ fn build_rollup_query(
             .map(|pr| format!(" isRequired(pullRequestNumber: {pr})"))
             .unwrap_or_default();
         query.push_str(&format!(
-            " c{idx}: object(oid: \"{sha}\") {{ ... on Commit {{ oid associatedPullRequests(first: 5) {{ nodes {{ number state headRefOid }} }} statusCheckRollup {{ contexts(first: 100) {{ nodes {{ __typename ... on CheckRun {{ name status conclusion detailsUrl startedAt completedAt databaseId{is_req_field} }} ... on StatusContext {{ context state targetUrl createdAt{is_req_field} }} }} }} }} }} }}"
+            " c{idx}: object(oid: \"{sha}\") {{ ... on Commit {{ oid associatedPullRequests(first: 5) {{ nodes {{ number state headRefOid url }} }} statusCheckRollup {{ contexts(first: 100) {{ nodes {{ __typename ... on CheckRun {{ name status conclusion detailsUrl startedAt completedAt databaseId{is_req_field} }} ... on StatusContext {{ context state targetUrl createdAt{is_req_field} }} }} }} }} }} }}"
         ));
     }
     query.push_str(" } }");
@@ -420,12 +427,13 @@ pub fn parse_rollup_response(response: &Value, shas: &[String]) -> Result<Vec<Co
         let Some(commit) = repo.get(&alias).and_then(Value::as_object) else {
             continue;
         };
-        let pr_number = select_associated_pr(commit.get("associatedPullRequests"), sha);
+        let (pr_number, open_pr) = select_associated_pr(commit.get("associatedPullRequests"), sha);
         let checks = parse_contexts(commit.get("statusCheckRollup"));
         let badge = aggregate_badge(&checks);
         results.push(CommitCiState {
             commit_sha: sha.clone(),
             pr_number,
+            open_pr,
             checks,
             badge,
         });
@@ -433,10 +441,15 @@ pub fn parse_rollup_response(response: &Value, shas: &[String]) -> Result<Vec<Co
     Ok(results)
 }
 
-fn select_associated_pr(associated: Option<&Value>, sha: &str) -> Option<u64> {
-    let nodes = associated?.get("nodes")?.as_array()?;
-    let mut open_match = None;
-    let mut any_open = None;
+fn select_associated_pr(associated: Option<&Value>, sha: &str) -> (Option<u64>, Option<PrLink>) {
+    let Some(nodes) = associated
+        .and_then(|value| value.get("nodes"))
+        .and_then(Value::as_array)
+    else {
+        return (None, None);
+    };
+    let mut open_match: Option<(u64, Option<String>)> = None;
+    let mut any_open: Option<(u64, Option<String>)> = None;
     let mut first = None;
     for node in nodes {
         let Some(number) = node.get("number").and_then(Value::as_u64) else {
@@ -450,19 +463,27 @@ fn select_associated_pr(associated: Option<&Value>, sha: &str) -> Option<u64> {
             .and_then(Value::as_str)
             .is_some_and(|s| s.eq_ignore_ascii_case("OPEN"));
         if is_open {
+            let url = node
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|url| crate::log_data::is_valid_pr_url(url))
+                .map(str::to_owned);
             if any_open.is_none() {
-                any_open = Some(number);
+                any_open = Some((number, url.clone()));
             }
             if node
                 .get("headRefOid")
                 .and_then(Value::as_str)
                 .is_some_and(|oid| oid.eq_ignore_ascii_case(sha))
             {
-                open_match = Some(number);
+                open_match = Some((number, url));
             }
         }
     }
-    open_match.or(any_open).or(first)
+    let chosen_open = open_match.or(any_open);
+    let pr_number = chosen_open.as_ref().map(|(number, _)| *number).or(first);
+    let open_pr = chosen_open.and_then(|(number, url)| url.map(|url| PrLink { number, url }));
+    (pr_number, open_pr)
 }
 
 fn parse_contexts(rollup: Option<&Value>) -> Vec<CheckInfo> {
@@ -1175,7 +1196,12 @@ mod tests {
                     "c0": {
                         "oid": sha,
                         "associatedPullRequests": {
-                            "nodes": [{ "number": 42, "state": "OPEN", "headRefOid": sha }]
+                            "nodes": [{
+                                "number": 42,
+                                "state": "OPEN",
+                                "headRefOid": sha,
+                                "url": "https://github.com/o/r/pull/42"
+                            }]
                         },
                         "statusCheckRollup": {
                             "contexts": {
@@ -1208,6 +1234,13 @@ mod tests {
         let mut states = parse_rollup_response(&resp, std::slice::from_ref(&sha)).unwrap();
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].pr_number, Some(42));
+        assert_eq!(
+            states[0].open_pr,
+            Some(PrLink {
+                number: 42,
+                url: "https://github.com/o/r/pull/42".into(),
+            })
+        );
         // Before requiredness overlay, unknown requiredness falls back to RequiredFailed.
         assert_eq!(states[0].badge, Some(CiBadge::RequiredFailed));
 

@@ -6,6 +6,12 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrLink {
+    pub number: u64,
+    pub url: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct PullRequest {
     pub host: String,
