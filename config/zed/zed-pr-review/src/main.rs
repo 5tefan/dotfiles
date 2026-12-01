@@ -500,6 +500,7 @@ fn run(cli: Cli) -> Result<()> {
             &current,
             active_review.as_ref(),
             "COMMENT",
+            true,
             cli.editor.as_deref(),
         )?,
         Action::Approve => submit(
@@ -509,6 +510,7 @@ fn run(cli: Cli) -> Result<()> {
             &current,
             active_review.as_ref(),
             "APPROVE",
+            true,
             cli.editor.as_deref(),
         )?,
         Action::RequestChanges => submit(
@@ -518,6 +520,7 @@ fn run(cli: Cli) -> Result<()> {
             &current,
             active_review.as_ref(),
             "REQUEST_CHANGES",
+            true,
             cli.editor.as_deref(),
         )?,
         Action::List { json } => list(&draft, &store.directory, json)?,
@@ -1135,10 +1138,10 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
         "PR #{} changed on GitHub since opening. Re-run ctrl-shift-g to refresh the review stack",
         entry.pr.number
     );
-    let event = match choice {
-        ReviewAction::Comment => "COMMENT",
-        ReviewAction::Approve => "APPROVE",
-        ReviewAction::RequestChanges => "REQUEST_CHANGES",
+    let (event, prompt_for_message) = match choice {
+        ReviewAction::Comment { with_message } => ("COMMENT", with_message),
+        ReviewAction::Approve { with_message } => ("APPROVE", with_message),
+        ReviewAction::RequestChanges { with_message } => ("REQUEST_CHANGES", with_message),
         ReviewAction::Cancel | ReviewAction::CloseStack => unreachable!(),
     };
     submit(
@@ -1148,6 +1151,7 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
         &fresh_pr,
         Some(&entry),
         event,
+        prompt_for_message,
         cli.editor.as_deref(),
     )?;
     // Stay on the review stack so the user can move to the next PR with ctrl-shift-k/j.
@@ -1630,6 +1634,7 @@ fn submit(
     current: &PullRequest,
     review_entry: Option<&ReviewEntry>,
     event: &str,
+    prompt_for_message: bool,
     editor: Option<&str>,
 ) -> Result<()> {
     draft.editable()?;
@@ -1650,18 +1655,31 @@ fn submit(
         !client.pending_review(draft.pr.number)?,
         "You already have a pending review on GitHub. Submit or discard it there first; this tool will not alter it"
     );
-    println!(
-        "Decision: {event}; {} inline comments. Save and close the message tab to submit. A blank message aborts.",
-        draft.comments.len()
-    );
-    let template = review_template(&draft.comments, |path| {
-        client.blob(&draft.pr.head_sha, path)
-    })?;
-    let message = review_summary(&edit_message(store, editor, &template, "review")?);
-    if message.trim().is_empty() {
-        println!("Blank review message: aborted. All comments kept; nothing published.");
-        return Ok(());
-    }
+    let message = if prompt_for_message {
+        println!(
+            "Decision: {event}; {} inline comments. Save and close the message tab to submit. A blank message aborts.",
+            draft.comments.len()
+        );
+        let template = review_template(&draft.comments, |path| {
+            client.blob(&draft.pr.head_sha, path)
+        })?;
+        let message = review_summary(&edit_message(store, editor, &template, "review")?);
+        if message.trim().is_empty() {
+            println!("Blank review message: aborted. All comments kept; nothing published.");
+            return Ok(());
+        }
+        message
+    } else {
+        ensure!(
+            event == "APPROVE" || !draft.comments.is_empty(),
+            "Cannot submit a {event} review with no summary message and no inline comments"
+        );
+        println!(
+            "Decision: {event}; {} inline comments; no summary message.",
+            draft.comments.len()
+        );
+        String::new()
+    };
     let files = client.files(draft.pr.number)?;
     for (index, comment) in draft.comments.iter().enumerate() {
         let blob = client.blob(&draft.pr.head_sha, &comment.path)?;
@@ -1763,9 +1781,11 @@ fn review_matches(value: &Value, pr: &PullRequest, payload: &Value) -> bool {
         Some("REQUEST_CHANGES") => "CHANGES_REQUESTED",
         _ => return false,
     };
+    let body_matches = (value["body"].is_string() || value["body"].is_null())
+        && value["body"].as_str().unwrap_or("") == payload["body"].as_str().unwrap_or("");
     (value["state"] == state || (state != "COMMENTED" && value["state"] == "DISMISSED"))
         && value["commit_id"] == pr.head_sha
-        && value["body"] == payload["body"]
+        && body_matches
         && value["user"]["login"]
             .as_str()
             .is_some_and(|login| login.eq_ignore_ascii_case(&pr.reviewer))

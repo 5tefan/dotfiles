@@ -20,11 +20,77 @@ use crate::log_view::{Screen, plain_status};
 pub enum ReviewAction {
     /// Archive and clear the local draft for this PR, staying on the review stack.
     Cancel,
+    /// Submit a COMMENT review. When `with_message` is false, submit with an empty body
+    /// without opening an editor (only offered when inline comments are pending).
+    Comment { with_message: bool },
+    /// Submit an APPROVE review. When `with_message` is false, submit with an empty body
+    /// without opening an editor.
+    Approve { with_message: bool },
+    /// Submit a REQUEST_CHANGES review. When `with_message` is false, submit with an empty body
+    /// without opening an editor (only offered when inline comments are pending).
+    RequestChanges { with_message: bool },
+    /// Abandon all local review/pr-* revisions and return to previous @.
+    CloseStack,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConfirmKind {
     Comment,
     Approve,
     RequestChanges,
-    /// Abandon all local review/pr-* revisions and return to previous @.
-    CloseStack,
+}
+
+impl ConfirmKind {
+    fn from_action(action: ReviewAction, pending_comments: usize) -> Option<Self> {
+        match action {
+            ReviewAction::Approve { .. } => Some(Self::Approve),
+            ReviewAction::Comment { .. } if pending_comments > 0 => Some(Self::Comment),
+            ReviewAction::RequestChanges { .. } if pending_comments > 0 => {
+                Some(Self::RequestChanges)
+            }
+            _ => None,
+        }
+    }
+
+    fn into_action(self, with_message: bool) -> ReviewAction {
+        match self {
+            Self::Comment => ReviewAction::Comment { with_message },
+            Self::Approve => ReviewAction::Approve { with_message },
+            Self::RequestChanges => ReviewAction::RequestChanges { with_message },
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Comment => " Comment on PR ",
+            Self::Approve => " Approve PR ",
+            Self::RequestChanges => " Request changes ",
+        }
+    }
+
+    fn question(self) -> &'static str {
+        match self {
+            Self::Comment => "Submit comment review without a summary message?",
+            Self::Approve => "Approve without a summary message?",
+            Self::RequestChanges => "Request changes without a summary message?",
+        }
+    }
+
+    fn event(self) -> &'static str {
+        match self {
+            Self::Comment => "COMMENT",
+            Self::Approve => "APPROVE",
+            Self::RequestChanges => "REQUEST_CHANGES",
+        }
+    }
+
+    fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Comment => "submit now",
+            Self::Approve => "approve now",
+            Self::RequestChanges => "request changes now",
+        }
+    }
 }
 
 const CHOICES: [(ReviewAction, &str, &str); 5] = [
@@ -34,17 +100,19 @@ const CHOICES: [(ReviewAction, &str, &str); 5] = [
         "Archive and clear local draft for this PR; stay on stack.",
     ),
     (
-        ReviewAction::Comment,
+        ReviewAction::Comment { with_message: true },
         "2  Comment",
         "Submit a COMMENT-only review; stay on stack.",
     ),
     (
-        ReviewAction::Approve,
+        ReviewAction::Approve {
+            with_message: false,
+        },
         "3  Approve",
-        "Submit an APPROVE review; stay on stack.",
+        "Submit an APPROVE review (with or without a summary); stay on stack.",
     ),
     (
-        ReviewAction::RequestChanges,
+        ReviewAction::RequestChanges { with_message: true },
         "4  Request changes",
         "Submit a REQUEST_CHANGES review; stay on stack.",
     ),
@@ -104,11 +172,54 @@ fn choose_plain(
     match line.trim() {
         "" | "q" | "\u{1b}" | "\u{3}" => Ok(None),
         "1" => Ok(Some(ReviewAction::Cancel)),
-        "2" => Ok(Some(ReviewAction::Comment)),
-        "3" => Ok(Some(ReviewAction::Approve)),
-        "4" => Ok(Some(ReviewAction::RequestChanges)),
+        "2" => {
+            if pending_comments > 0 {
+                confirm_plain(input, output, ConfirmKind::Comment, pending_comments)
+            } else {
+                Ok(Some(ReviewAction::Comment { with_message: true }))
+            }
+        }
+        "3" => confirm_plain(input, output, ConfirmKind::Approve, pending_comments),
+        "4" => {
+            if pending_comments > 0 {
+                confirm_plain(input, output, ConfirmKind::RequestChanges, pending_comments)
+            } else {
+                Ok(Some(ReviewAction::RequestChanges { with_message: true }))
+            }
+        }
         "5" => Ok(Some(ReviewAction::CloseStack)),
         _ => bail!("Invalid review choice: enter 1–5 or leave blank; no action selected"),
+    }
+}
+
+fn confirm_plain(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    kind: ConfirmKind,
+    pending_comments: usize,
+) -> Result<Option<ReviewAction>> {
+    write!(
+        output,
+        "{} ({pending_comments} inline comment{}) [Y/e/n] (Enter/y: {}, e: write summary, n/q: cancel): ",
+        kind.question(),
+        if pending_comments == 1 { "" } else { "s" },
+        kind.confirm_label(),
+    )?;
+    output.flush()?;
+    let mut line = String::new();
+    let bytes = input
+        .read_line(&mut line)
+        .context("Cannot read submission confirmation; no action selected")?;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    match line.trim() {
+        "" | "y" | "Y" => Ok(Some(kind.into_action(false))),
+        "e" | "E" => Ok(Some(kind.into_action(true))),
+        "n" | "N" | "q" | "Q" | "\u{1b}" | "\u{3}" => Ok(None),
+        _ => bail!(
+            "Invalid submission confirmation: enter y, e, or n (or press Enter); no action selected"
+        ),
     }
 }
 
@@ -144,7 +255,7 @@ fn run(
     last_submitted: Option<&str>,
 ) -> Result<Option<ReviewAction>> {
     terminal.clear()?;
-    let mut menu = Menu::default();
+    let mut menu = Menu::new(pending_comments);
     let mut dirty = true;
     loop {
         if screen.stopped.load(Ordering::Relaxed) {
@@ -158,6 +269,7 @@ fn run(
                     pending_comments,
                     last_submitted,
                     menu.selected,
+                    menu.confirming,
                 )
             })?;
             dirty = false;
@@ -181,9 +293,19 @@ fn run(
 #[derive(Default)]
 struct Menu {
     selected: Option<usize>,
+    confirming: Option<ConfirmKind>,
+    pending_comments: usize,
 }
 
 impl Menu {
+    fn new(pending_comments: usize) -> Self {
+        Self {
+            selected: None,
+            confirming: None,
+            pending_comments,
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> ControlFlow<Option<ReviewAction>> {
         if key.kind == KeyEventKind::Release {
             return ControlFlow::Continue(());
@@ -200,6 +322,22 @@ impl Menu {
         ) {
             return ControlFlow::Continue(());
         }
+        if let Some(kind) = self.confirming {
+            if key.kind != KeyEventKind::Press {
+                return ControlFlow::Continue(());
+            }
+            return match key.code {
+                KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
+                    ControlFlow::Break(Some(kind.into_action(false)))
+                }
+                KeyCode::Char('e' | 'E') => ControlFlow::Break(Some(kind.into_action(true))),
+                KeyCode::Backspace => {
+                    self.confirming = None;
+                    ControlFlow::Continue(())
+                }
+                _ => ControlFlow::Continue(()),
+            };
+        }
         match key.code {
             KeyCode::Up | KeyCode::Left => {
                 self.selected = Some(self.selected.map_or(CHOICES.len() - 1, |index| {
@@ -210,10 +348,26 @@ impl Menu {
                 self.selected = Some(self.selected.map_or(0, |index| (index + 1) % CHOICES.len()));
             }
             KeyCode::Enter if key.kind == KeyEventKind::Press => {
-                return ControlFlow::Break(self.selected.map(|index| CHOICES[index].0));
+                return match self.selected.map(|index| CHOICES[index].0) {
+                    Some(action) => {
+                        if let Some(kind) = ConfirmKind::from_action(action, self.pending_comments)
+                        {
+                            self.confirming = Some(kind);
+                            ControlFlow::Continue(())
+                        } else {
+                            ControlFlow::Break(Some(action))
+                        }
+                    }
+                    None => ControlFlow::Break(None),
+                };
             }
             KeyCode::Char(number @ '1'..='5') if key.kind == KeyEventKind::Press => {
-                return ControlFlow::Break(Some(CHOICES[number as usize - '1' as usize].0));
+                let action = CHOICES[number as usize - '1' as usize].0;
+                if let Some(kind) = ConfirmKind::from_action(action, self.pending_comments) {
+                    self.confirming = Some(kind);
+                    return ControlFlow::Continue(());
+                }
+                return ControlFlow::Break(Some(action));
             }
             _ => {}
         }
@@ -249,12 +403,13 @@ fn draw(
     pending_comments: usize,
     last_submitted: Option<&str>,
     selected: Option<usize>,
+    confirming: Option<ConfirmKind>,
 ) {
     let dialog = centered(frame.area());
     frame.render_widget(Clear, dialog);
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Finish PR review ")
+        .title(confirming.map_or(" Finish PR review ", ConfirmKind::title))
         .title_alignment(Alignment::Center);
     let inner = block.inner(dialog);
     frame.render_widget(block, dialog);
@@ -278,6 +433,35 @@ fn draw(
             .alignment(Alignment::Center),
         pending,
     );
+    if let Some(kind) = confirming {
+        let prompt = vec![
+            Line::styled(
+                kind.question(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
+            Line::from(""),
+            Line::from(format!(
+                "Submits a {} review with no body and {pending_comments} inline comment{}.",
+                kind.event(),
+                if pending_comments == 1 { "" } else { "s" }
+            )),
+        ];
+        frame.render_widget(Paragraph::new(prompt).alignment(Alignment::Center), choices);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "Enter / y: {} · e: write summary in editor",
+                kind.confirm_label()
+            ))
+            .alignment(Alignment::Center),
+            help,
+        );
+        frame.render_widget(
+            Paragraph::new("Backspace: back · Esc / q / Ctrl-C: cancel; keep draft")
+                .alignment(Alignment::Center),
+            dismissal,
+        );
+        return;
+    }
     let detailed = choices.height >= 10 && choices.width >= 60;
     let items = CHOICES.iter().map(|(_, title, description)| {
         let mut lines = vec![Line::styled(
@@ -603,10 +787,132 @@ mod tests {
     #[test]
     fn numbers_return_all_five_explicit_actions() {
         for (number, (action, _, _)) in ('1'..='5').zip(CHOICES) {
+            let mut menu = Menu::default();
+            if matches!(action, ReviewAction::Approve { .. }) {
+                assert_eq!(
+                    menu.key(key(KeyCode::Char(number))),
+                    ControlFlow::Continue(())
+                );
+                assert_eq!(menu.confirming, Some(ConfirmKind::Approve));
+                assert_eq!(
+                    menu.key(key(KeyCode::Enter)),
+                    ControlFlow::Break(Some(ReviewAction::Approve {
+                        with_message: false
+                    }))
+                );
+            } else {
+                assert_eq!(
+                    menu.key(key(KeyCode::Char(number))),
+                    ControlFlow::Break(Some(action))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn confirmation_supports_quick_submit_editor_back_and_cancel_for_approve_comment_and_rc() {
+        let cases = [
+            (
+                '2',
+                1,
+                ConfirmKind::Comment,
+                ReviewAction::Comment {
+                    with_message: false,
+                },
+                ReviewAction::Comment { with_message: true },
+            ),
+            (
+                '3',
+                0,
+                ConfirmKind::Approve,
+                ReviewAction::Approve {
+                    with_message: false,
+                },
+                ReviewAction::Approve { with_message: true },
+            ),
+            (
+                '4',
+                2,
+                ConfirmKind::RequestChanges,
+                ReviewAction::RequestChanges {
+                    with_message: false,
+                },
+                ReviewAction::RequestChanges { with_message: true },
+            ),
+        ];
+
+        for (number, pending, kind, quick_action, editor_action) in cases {
+            for confirm_key in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('Y')] {
+                let mut menu = Menu::new(pending);
+                assert_eq!(
+                    menu.key(key(KeyCode::Char(number))),
+                    ControlFlow::Continue(())
+                );
+                assert_eq!(menu.confirming, Some(kind));
+                assert_eq!(
+                    menu.key(key(confirm_key)),
+                    ControlFlow::Break(Some(quick_action))
+                );
+            }
+            for editor_key in [KeyCode::Char('e'), KeyCode::Char('E')] {
+                let mut menu = Menu::new(pending);
+                assert_eq!(
+                    menu.key(key(KeyCode::Char(number))),
+                    ControlFlow::Continue(())
+                );
+                assert_eq!(
+                    menu.key(key(editor_key)),
+                    ControlFlow::Break(Some(editor_action))
+                );
+            }
+            let mut menu = Menu::new(pending);
             assert_eq!(
-                Menu::default().key(key(KeyCode::Char(number))),
-                ControlFlow::Break(Some(action))
+                menu.key(key(KeyCode::Char(number))),
+                ControlFlow::Continue(())
             );
+            assert_eq!(menu.confirming, Some(kind));
+            assert_eq!(menu.key(key(KeyCode::Backspace)), ControlFlow::Continue(()));
+            assert_eq!(menu.confirming, None);
+
+            for cancel_event in [
+                key(KeyCode::Esc),
+                key(KeyCode::Char('q')),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ] {
+                let mut menu = Menu::new(pending);
+                assert_eq!(
+                    menu.key(key(KeyCode::Char(number))),
+                    ControlFlow::Continue(())
+                );
+                assert_eq!(menu.key(cancel_event), ControlFlow::Break(None));
+            }
+        }
+
+        // Comment and RequestChanges with 0 pending comments go straight to editor.
+        assert_eq!(
+            Menu::new(0).key(key(KeyCode::Char('2'))),
+            ControlFlow::Break(Some(ReviewAction::Comment { with_message: true }))
+        );
+        assert_eq!(
+            Menu::new(0).key(key(KeyCode::Char('4'))),
+            ControlFlow::Break(Some(ReviewAction::RequestChanges { with_message: true }))
+        );
+
+        // Releases, repeats, and modified keys do not confirm submission.
+        for ignored in [
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Release),
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new_with_kind(KeyCode::Char('y'), KeyModifiers::NONE, KeyEventKind::Repeat),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT),
+            key(KeyCode::Char('x')),
+        ] {
+            let mut menu = Menu {
+                selected: Some(2),
+                confirming: Some(ConfirmKind::Approve),
+                pending_comments: 0,
+            };
+            assert_eq!(menu.key(ignored), ControlFlow::Continue(()));
+            assert_eq!(menu.confirming, Some(ConfirmKind::Approve));
         }
     }
 
@@ -616,10 +922,22 @@ mod tests {
         for index in [0, 1, 2, 3, 4, 0] {
             assert_eq!(menu.key(key(KeyCode::Down)), ControlFlow::Continue(()));
             assert_eq!(menu.selected, Some(index));
-            assert_eq!(
-                menu.key(key(KeyCode::Enter)),
-                ControlFlow::Break(Some(CHOICES[index].0))
-            );
+            if matches!(CHOICES[index].0, ReviewAction::Approve { .. }) {
+                assert_eq!(menu.key(key(KeyCode::Enter)), ControlFlow::Continue(()));
+                assert_eq!(menu.confirming, Some(ConfirmKind::Approve));
+                assert_eq!(
+                    menu.key(key(KeyCode::Enter)),
+                    ControlFlow::Break(Some(ReviewAction::Approve {
+                        with_message: false
+                    }))
+                );
+                menu.confirming = None;
+            } else {
+                assert_eq!(
+                    menu.key(key(KeyCode::Enter)),
+                    ControlFlow::Break(Some(CHOICES[index].0))
+                );
+            }
         }
         for index in [4, 3, 2, 1, 0, 4] {
             assert_eq!(menu.key(key(KeyCode::Up)), ControlFlow::Continue(()));
@@ -644,20 +962,46 @@ mod tests {
             KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL),
             key(KeyCode::Char('x')),
         ] {
-            let mut menu = Menu { selected: Some(0) };
+            let mut menu = Menu {
+                selected: Some(0),
+                confirming: None,
+                pending_comments: 0,
+            };
             assert_eq!(menu.key(event), ControlFlow::Continue(()));
             assert_eq!(menu.selected, Some(0));
+            assert_eq!(menu.confirming, None);
         }
     }
 
     #[test]
-    fn plain_menu_reads_only_one_line_for_every_choice() {
+    fn plain_menu_reads_only_needed_lines_for_every_choice() {
         for (number, (action, _, _)) in ('1'..='5').zip(CHOICES) {
-            let mut input = Cursor::new(format!(" {number} \r\nReview body\nAnother line\n"));
+            let (prompt_input, expected) = match action {
+                ReviewAction::Comment { .. } => (
+                    format!(" {number} \r\ny\nReview body\nAnother line\n"),
+                    ReviewAction::Comment {
+                        with_message: false,
+                    },
+                ),
+                ReviewAction::Approve { .. } => (
+                    format!(" {number} \r\ny\nReview body\nAnother line\n"),
+                    ReviewAction::Approve {
+                        with_message: false,
+                    },
+                ),
+                ReviewAction::RequestChanges { .. } => (
+                    format!(" {number} \r\ny\nReview body\nAnother line\n"),
+                    ReviewAction::RequestChanges {
+                        with_message: false,
+                    },
+                ),
+                other => (format!(" {number} \r\nReview body\nAnother line\n"), other),
+            };
+            let mut input = Cursor::new(prompt_input);
             let mut output = Vec::new();
             assert_eq!(
                 choose_plain(&mut input, &mut output, "PR #42", 2, None).unwrap(),
-                Some(action)
+                Some(expected)
             );
             let mut remaining = String::new();
             input.read_to_string(&mut remaining).unwrap();
@@ -669,6 +1013,84 @@ mod tests {
                 assert!(output.contains(description));
             }
         }
+        // With 0 pending comments, Comment and RequestChanges read only one line and open the editor.
+        for (number, expected) in [
+            ("2", ReviewAction::Comment { with_message: true }),
+            ("4", ReviewAction::RequestChanges { with_message: true }),
+        ] {
+            let mut input = Cursor::new(format!("{number}\nRest\n"));
+            assert_eq!(
+                choose_plain(&mut input, &mut Vec::new(), "PR #42", 0, None).unwrap(),
+                Some(expected)
+            );
+            let mut remaining = String::new();
+            input.read_to_string(&mut remaining).unwrap();
+            assert_eq!(remaining, "Rest\n");
+        }
+        // Confirmation variants in plain mode.
+        for (choice, pending, reply, expected) in [
+            (
+                "3",
+                0,
+                "\n",
+                Some(ReviewAction::Approve {
+                    with_message: false,
+                }),
+            ),
+            (
+                "3",
+                0,
+                "y\n",
+                Some(ReviewAction::Approve {
+                    with_message: false,
+                }),
+            ),
+            (
+                "3",
+                0,
+                "e\n",
+                Some(ReviewAction::Approve { with_message: true }),
+            ),
+            ("3", 0, "n\n", None),
+            ("3", 0, "q\n", None),
+            ("3", 0, "", None),
+            (
+                "2",
+                1,
+                "\n",
+                Some(ReviewAction::Comment {
+                    with_message: false,
+                }),
+            ),
+            (
+                "2",
+                1,
+                "e\n",
+                Some(ReviewAction::Comment { with_message: true }),
+            ),
+            (
+                "4",
+                1,
+                "\n",
+                Some(ReviewAction::RequestChanges {
+                    with_message: false,
+                }),
+            ),
+            (
+                "4",
+                1,
+                "e\n",
+                Some(ReviewAction::RequestChanges { with_message: true }),
+            ),
+        ] {
+            let mut input = Cursor::new(format!("{choice}\n{reply}"));
+            assert_eq!(
+                choose_plain(&mut input, &mut Vec::new(), "PR #42", pending, None).unwrap(),
+                expected
+            );
+        }
+        let mut bad = Cursor::new("3\nmaybe\n");
+        assert!(choose_plain(&mut bad, &mut Vec::new(), "PR #42", 0, None).is_err());
     }
 
     #[test]
@@ -721,10 +1143,10 @@ mod tests {
         for (width, height) in [(120, 40), (80, 20), (40, 12), (10, 4), (1, 1), (0, 0)] {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
-                .draw(|frame| draw(frame, &label, 2, None, None))
+                .draw(|frame| draw(frame, &label, 2, None, None, None))
                 .unwrap();
             terminal
-                .draw(|frame| draw(frame, &label, 2, Some("COMMENTED"), Some(3)))
+                .draw(|frame| draw(frame, &label, 2, Some("COMMENTED"), Some(3), None))
                 .unwrap();
             if width >= 80 && height >= 20 {
                 let buffer = terminal.backend().buffer();
@@ -734,6 +1156,21 @@ mod tests {
                 for (_, title, description) in CHOICES {
                     assert!(text.contains(title));
                     assert!(text.contains(description));
+                }
+            }
+            for kind in [
+                ConfirmKind::Comment,
+                ConfirmKind::Approve,
+                ConfirmKind::RequestChanges,
+            ] {
+                terminal
+                    .draw(|frame| draw(frame, &label, 1, None, Some(2), Some(kind)))
+                    .unwrap();
+                if width >= 80 && height >= 20 {
+                    let buffer = terminal.backend().buffer();
+                    let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+                    assert!(text.contains(kind.question()));
+                    assert!(text.contains("1 inline comment"));
                 }
             }
         }
