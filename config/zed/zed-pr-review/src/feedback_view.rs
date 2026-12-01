@@ -11,7 +11,8 @@ use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -24,14 +25,17 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedThread};
+use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedGroup, IndexedThread};
 use crate::github::Client;
 use crate::log_view::{Screen, plain_status};
 use crate::message::review_summary;
 use crate::model::{Comment, PullRequest};
+use crate::push;
+use crate::review_stack;
 use crate::store::{Draft, Store};
 
 const SNIPPET_CONTEXT: usize = 4;
+const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub struct ReviewContext {
@@ -95,6 +99,8 @@ struct AppState {
     list_scroll: usize,
     focus: FocusTarget,
     include_all: bool,
+    show_whole_stack: bool,
+    current_change_id: Option<String>,
     status: String,
     index: FeedbackIndex,
     drafts: HashMap<(u64, String), FeedbackDraft>,
@@ -108,6 +114,7 @@ impl AppState {
         drafts: HashMap<(u64, String), FeedbackDraft>,
         review_pr: Option<PullRequest>,
         review_comments: Vec<Comment>,
+        current_change_id: Option<String>,
         include_all: bool,
     ) -> Self {
         let mut state = Self {
@@ -116,6 +123,8 @@ impl AppState {
             list_scroll: 0,
             focus: FocusTarget::Snippet,
             include_all,
+            show_whole_stack: false,
+            current_change_id,
             status:
                 "j/k: navigate · Tab/h/l: focus · Space: trigger · click snippet/buttons · q: quit"
                     .into(),
@@ -126,6 +135,61 @@ impl AppState {
         };
         state.rebuild_rows(None);
         state
+    }
+
+    fn active_group(&self) -> Option<&IndexedGroup> {
+        if self.review_pr.is_some() {
+            return self.index.groups.first();
+        }
+        let cid = self.current_change_id.as_deref()?;
+        self.index.groups.iter().find(|g| g.change_id == cid)
+    }
+
+    fn set_current_revision(
+        &mut self,
+        change_id: Option<String>,
+        index: FeedbackIndex,
+        review_pr: Option<PullRequest>,
+        review_comments: Vec<Comment>,
+        drafts: HashMap<(u64, String), FeedbackDraft>,
+    ) {
+        self.current_change_id = change_id;
+        self.index = index;
+        self.review_pr = review_pr;
+        self.review_comments = review_comments;
+        self.drafts = drafts;
+        self.list_scroll = 0;
+        self.selected_row = None;
+        self.focus = FocusTarget::Snippet;
+        self.rebuild_rows(None);
+    }
+
+    fn sync_drafts(
+        &mut self,
+        drafts: HashMap<(u64, String), FeedbackDraft>,
+        review_comments: Option<Vec<Comment>>,
+    ) -> bool {
+        let drafts_changed = drafts != self.drafts;
+        let comments_changed = review_comments
+            .as_ref()
+            .is_some_and(|comments| *comments != self.review_comments);
+        if !drafts_changed && !comments_changed {
+            return false;
+        }
+        let keep_thread = match self.selected() {
+            Some(ListRow::Thread(t)) => Some(t.thread.id.clone()),
+            _ => None,
+        };
+        self.drafts = drafts;
+        if let Some(comments) = review_comments {
+            self.review_comments = comments;
+        }
+        if comments_changed {
+            self.rebuild_rows(keep_thread.as_deref());
+        } else {
+            self.clamp_focus();
+        }
+        true
     }
 
     fn rebuild_rows(&mut self, preserve_thread_id: Option<&str>) {
@@ -144,9 +208,20 @@ impl AppState {
             }
         }
 
+        let filter_change_id = if self.review_pr.is_none() && !self.show_whole_stack {
+            self.current_change_id.as_deref()
+        } else {
+            None
+        };
+
         let visible = feedback::visible_threads(&self.index, self.include_all);
         let mut current_group: Option<usize> = None;
         for item in visible {
+            if let Some(cid) = filter_change_id
+                && item.change_id != cid
+            {
+                continue;
+            }
             if current_group != Some(item.group_index) {
                 current_group = Some(item.group_index);
                 let title = if self.review_pr.is_some() {
@@ -273,11 +348,412 @@ impl AppState {
     }
 }
 
+enum WatchRequest {
+    Check { generation: u64 },
+    ForceRefresh { generation: u64 },
+}
+
+enum WatchReply {
+    Switching {
+        generation: u64,
+        change_id: String,
+        client: Option<Client>,
+        review_ctx: Option<ReviewContext>,
+        review_comments: Vec<Comment>,
+        drafts: HashMap<(u64, String), FeedbackDraft>,
+        status: String,
+    },
+    Switched {
+        generation: u64,
+        change_id: String,
+        client: Option<Client>,
+        index: FeedbackIndex,
+        review_ctx: Option<ReviewContext>,
+        review_comments: Vec<Comment>,
+        drafts: HashMap<(u64, String), FeedbackDraft>,
+        status: String,
+    },
+    DraftsSynced {
+        generation: u64,
+        drafts: HashMap<(u64, String), FeedbackDraft>,
+        review_comments: Option<Vec<Comment>>,
+    },
+    Error {
+        generation: u64,
+        message: String,
+    },
+}
+
+struct WatchWorkerHandle {
+    requests: mpsc::Sender<WatchRequest>,
+    replies: mpsc::Receiver<WatchReply>,
+}
+
+struct WatchWorkerState {
+    default_client: Client,
+    workspace_client: Option<Client>,
+    state_dir: PathBuf,
+    feedback_dir: PathBuf,
+    last_change_id: Option<String>,
+    review_cache: HashMap<(u64, String), IndexedGroup>,
+    stack_index: Option<FeedbackIndex>,
+}
+
+impl WatchWorkerState {
+    fn resolve_workspace_client(&mut self) -> Result<Client> {
+        if let Some(ref client) = self.workspace_client {
+            return Ok(client.clone());
+        }
+        let client = Client::for_workspace(&self.default_client.root, None)?;
+        self.workspace_client = Some(client.clone());
+        Ok(client)
+    }
+
+    fn handle_request(&mut self, request: WatchRequest, replies: &mpsc::Sender<WatchReply>) {
+        let (generation, force) = match request {
+            WatchRequest::Check { generation } => (generation, false),
+            WatchRequest::ForceRefresh { generation } => (generation, true),
+        };
+
+        let rev = match review_stack::current_revision_readonly(&self.default_client.root) {
+            Ok(rev) => rev,
+            Err(err) => {
+                if force {
+                    let _ = replies.send(WatchReply::Error {
+                        generation,
+                        message: format!("Error: {err:#}"),
+                    });
+                } else {
+                    let _ = replies.send(WatchReply::DraftsSynced {
+                        generation,
+                        drafts: feedback::load_draft_map(&self.feedback_dir),
+                        review_comments: None,
+                    });
+                }
+                return;
+            }
+        };
+
+        let changed = self.last_change_id.as_deref() != Some(rev.change_id.as_str());
+        if !changed && !force {
+            let drafts = feedback::load_draft_map(&self.feedback_dir);
+            let review_comments =
+                review_stack::review_entry_for_change(&self.state_dir, &rev.change_id).map(
+                    |entry| {
+                        let draft_dir = self.state_dir.join(&entry.draft_key);
+                        load_review_comments(&draft_dir).unwrap_or_default()
+                    },
+                );
+            let _ = replies.send(WatchReply::DraftsSynced {
+                generation,
+                drafts,
+                review_comments,
+            });
+            return;
+        }
+
+        self.last_change_id = Some(rev.change_id.clone());
+        let drafts = feedback::load_draft_map(&self.feedback_dir);
+
+        if let Some(entry) = review_stack::review_entry_for_change(&self.state_dir, &rev.change_id)
+        {
+            let pr_client = Client {
+                root: self.default_client.root.clone(),
+                git_dir: self.default_client.git_dir.clone(),
+                host: entry.pr.host.clone(),
+                repo: entry.pr.repo.clone(),
+                reviewer: entry.pr.reviewer.clone(),
+            };
+            let ctx = ReviewContext {
+                draft_dir: self.state_dir.join(&entry.draft_key),
+                pr: entry.pr.clone(),
+            };
+            let review_comments = load_review_comments(&ctx.draft_dir).unwrap_or_default();
+            let cache_key = (entry.pr.number, entry.pr.head_sha.clone());
+
+            if !force && let Some(cached_group) = self.review_cache.get(&cache_key).cloned() {
+                let index = FeedbackIndex {
+                    version: 1,
+                    host: entry.pr.host.clone(),
+                    repo: entry.pr.repo.clone(),
+                    groups: vec![cached_group],
+                };
+                let _ = replies.send(WatchReply::Switched {
+                    generation,
+                    change_id: rev.change_id,
+                    client: Some(pr_client),
+                    index,
+                    review_ctx: Some(ctx),
+                    review_comments,
+                    drafts,
+                    status: format!(
+                        "Switched to PR #{} ({}).",
+                        entry.pr.number,
+                        plain_status(&entry.pr.title)
+                    ),
+                });
+                return;
+            }
+
+            let loading_msg = if force {
+                format!("Refreshing PR #{} from GitHub…", entry.pr.number)
+            } else {
+                format!("Loading feedback for PR #{}…", entry.pr.number)
+            };
+            let _ = replies.send(WatchReply::Switching {
+                generation,
+                change_id: rev.change_id.clone(),
+                client: Some(pr_client.clone()),
+                review_ctx: Some(ctx.clone()),
+                review_comments: review_comments.clone(),
+                drafts: drafts.clone(),
+                status: loading_msg,
+            });
+
+            match pr_client.fetch_review_threads(
+                entry.pr.number,
+                &entry.pr.head_ref,
+                &entry.pr.head_sha,
+            ) {
+                Ok(threads) => {
+                    let group = IndexedGroup {
+                        bookmark: entry.pr.head_ref.clone(),
+                        change_id: entry.change_id.clone(),
+                        commit_id: entry.commit_id.clone(),
+                        pr_number: entry.pr.number,
+                        pr_title: entry.pr.title.clone(),
+                        pr_url: entry.pr.url.clone(),
+                        head_sha: entry.pr.head_sha.clone(),
+                        threads,
+                    };
+                    self.review_cache.insert(cache_key, group.clone());
+                    let index = FeedbackIndex {
+                        version: 1,
+                        host: entry.pr.host.clone(),
+                        repo: entry.pr.repo.clone(),
+                        groups: vec![group],
+                    };
+                    let status = if force {
+                        format!("Refreshed PR #{} from GitHub.", entry.pr.number)
+                    } else {
+                        format!(
+                            "Switched to PR #{} ({}).",
+                            entry.pr.number,
+                            plain_status(&entry.pr.title)
+                        )
+                    };
+                    let _ = replies.send(WatchReply::Switched {
+                        generation,
+                        change_id: rev.change_id,
+                        client: Some(pr_client),
+                        index,
+                        review_ctx: Some(ctx),
+                        review_comments,
+                        drafts,
+                        status,
+                    });
+                }
+                Err(err) => {
+                    let _ = replies.send(WatchReply::Error {
+                        generation,
+                        message: format!("Error loading PR #{}: {err:#}", entry.pr.number),
+                    });
+                }
+            }
+            return;
+        }
+
+        // Own-stack mode.
+        let cached_hit = !force
+            && self
+                .stack_index
+                .as_ref()
+                .is_some_and(|idx| idx.groups.iter().any(|g| g.change_id == rev.change_id));
+
+        if cached_hit && let Some(index) = self.stack_index.clone() {
+            let status = match index.groups.iter().find(|g| g.change_id == rev.change_id) {
+                Some(group) => format!(
+                    "Switched to PR #{} ({}).",
+                    group.pr_number,
+                    plain_status(&group.bookmark)
+                ),
+                None => format!(
+                    "No open PR for current revision ({}).",
+                    short_change_id(&rev.change_id)
+                ),
+            };
+            let client = self.workspace_client.clone();
+            let _ = replies.send(WatchReply::Switched {
+                generation,
+                change_id: rev.change_id,
+                client,
+                index,
+                review_ctx: None,
+                review_comments: Vec::new(),
+                drafts,
+                status,
+            });
+            return;
+        }
+
+        // Check locally whether @ has a bookmark in the stack before hitting GitHub.
+        let needs_fetch = if force {
+            true
+        } else {
+            push::discover_stack_bookmarks(
+                &self.default_client.root,
+                &self.default_client.git_dir,
+                None,
+                true,
+            )
+            .ok()
+            .is_some_and(|bms| bms.iter().any(|b| b.change_id == rev.change_id))
+        };
+
+        if !needs_fetch {
+            let index = self.stack_index.clone().unwrap_or_else(|| FeedbackIndex {
+                version: 1,
+                host: self.default_client.host.clone(),
+                repo: self.default_client.repo.clone(),
+                groups: Vec::new(),
+            });
+            let status = format!(
+                "No open PR for current revision ({}).",
+                short_change_id(&rev.change_id)
+            );
+            let client = self.workspace_client.clone();
+            let _ = replies.send(WatchReply::Switched {
+                generation,
+                change_id: rev.change_id,
+                client,
+                index,
+                review_ctx: None,
+                review_comments: Vec::new(),
+                drafts,
+                status,
+            });
+            return;
+        }
+
+        let loading_msg = if force {
+            "Refreshing feedback from GitHub…".into()
+        } else {
+            format!("Loading feedback for {}…", short_change_id(&rev.change_id))
+        };
+        let _ = replies.send(WatchReply::Switching {
+            generation,
+            change_id: rev.change_id.clone(),
+            client: self.workspace_client.clone(),
+            review_ctx: None,
+            review_comments: Vec::new(),
+            drafts: drafts.clone(),
+            status: loading_msg,
+        });
+
+        let ws_client = match self.resolve_workspace_client() {
+            Ok(client) => client,
+            Err(err) => {
+                let _ = replies.send(WatchReply::Error {
+                    generation,
+                    message: format!("Error: {err:#}"),
+                });
+                return;
+            }
+        };
+
+        match feedback::fetch_stack_feedback(&ws_client, None, None) {
+            Ok(index) => {
+                let _ = feedback::save_index(&self.feedback_dir, &index);
+                self.stack_index = Some(index.clone());
+                let status = if force {
+                    "Refreshed from GitHub.".into()
+                } else {
+                    match index.groups.iter().find(|g| g.change_id == rev.change_id) {
+                        Some(group) => format!(
+                            "Switched to PR #{} ({}).",
+                            group.pr_number,
+                            plain_status(&group.bookmark)
+                        ),
+                        None => format!(
+                            "No open PR for current revision ({}).",
+                            short_change_id(&rev.change_id)
+                        ),
+                    }
+                };
+                let _ = replies.send(WatchReply::Switched {
+                    generation,
+                    change_id: rev.change_id,
+                    client: Some(ws_client),
+                    index,
+                    review_ctx: None,
+                    review_comments: Vec::new(),
+                    drafts,
+                    status,
+                });
+            }
+            Err(err) => {
+                let _ = replies.send(WatchReply::Error {
+                    generation,
+                    message: format!("Error: {err:#}"),
+                });
+            }
+        }
+    }
+}
+
+fn spawn_watch_worker(
+    default_client: Client,
+    state_dir: PathBuf,
+    feedback_dir: PathBuf,
+    initial_change_id: Option<String>,
+    initial_index: &FeedbackIndex,
+    review_ctx: Option<&ReviewContext>,
+) -> Option<WatchWorkerHandle> {
+    let mut review_cache = HashMap::new();
+    let (workspace_client, stack_index) = if let Some(ctx) = review_ctx {
+        if let Some(group) = initial_index.groups.first() {
+            review_cache.insert((ctx.pr.number, ctx.pr.head_sha.clone()), group.clone());
+        }
+        (None, None)
+    } else {
+        (Some(default_client.clone()), Some(initial_index.clone()))
+    };
+
+    let mut worker = WatchWorkerState {
+        default_client,
+        workspace_client,
+        state_dir,
+        feedback_dir,
+        last_change_id: initial_change_id,
+        review_cache,
+        stack_index,
+    };
+
+    let (requests, jobs) = mpsc::channel();
+    let (results, replies) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("feedback-watch".into())
+        .spawn(move || {
+            while let Ok(req) = jobs.recv() {
+                worker.handle_request(req, &results);
+            }
+        })
+        .ok()?;
+    Some(WatchWorkerHandle { requests, replies })
+}
+
+fn short_change_id(change_id: &str) -> &str {
+    &change_id[..change_id.len().min(8)]
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     client: &Client,
+    state_dir: &Path,
     feedback_dir: &Path,
     initial_index: FeedbackIndex,
-    review_ctx: Option<ReviewContext>,
+    mut review_ctx: Option<ReviewContext>,
+    initial_change_id: Option<String>,
     explicit_pr: Option<&str>,
     revset: Option<&str>,
     include_all: bool,
@@ -287,6 +763,17 @@ pub fn run(
         print_plain_summary(&initial_index, feedback_dir, include_all);
         return Ok(());
     }
+
+    let follow_current = explicit_pr.is_none() && revset.is_none();
+    let current_change_id = if follow_current {
+        initial_change_id.or_else(|| {
+            review_stack::current_revision_readonly(&client.root)
+                .ok()
+                .map(|r| r.change_id)
+        })
+    } else {
+        None
+    };
 
     let (review_pr, review_comments) = match &review_ctx {
         Some(ctx) => {
@@ -301,8 +788,26 @@ pub fn run(
         drafts,
         review_pr,
         review_comments,
+        current_change_id.clone(),
         include_all,
     );
+
+    let mut active_client = client.clone();
+    let mut watch_worker = if follow_current {
+        spawn_watch_worker(
+            client.clone(),
+            state_dir.to_owned(),
+            feedback_dir.to_owned(),
+            current_change_id,
+            &app.index,
+            review_ctx.as_ref(),
+        )
+    } else {
+        None
+    };
+    let mut watch_generation: u64 = 0;
+    let mut watch_busy = false;
+    let mut next_watch = Instant::now() + WATCH_INTERVAL;
 
     let mut screen = Some(Screen::enter().context("Cannot enter the feedback viewer")?);
     let mut terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
@@ -321,10 +826,127 @@ pub fn run(
             break;
         }
 
+        if let Some(worker) = watch_worker.as_ref() {
+            let mut disconnected = false;
+            loop {
+                match worker.replies.try_recv() {
+                    Ok(WatchReply::Switching {
+                        generation,
+                        change_id,
+                        client: next_client,
+                        review_ctx: next_ctx,
+                        review_comments,
+                        drafts,
+                        status,
+                    }) => {
+                        if generation == watch_generation {
+                            if let Some(next) = next_client {
+                                active_client = next;
+                            }
+                            review_ctx = next_ctx;
+                            let empty_index = FeedbackIndex {
+                                version: 1,
+                                host: active_client.host.clone(),
+                                repo: active_client.repo.clone(),
+                                groups: Vec::new(),
+                            };
+                            app.set_current_revision(
+                                Some(change_id),
+                                empty_index,
+                                review_ctx.as_ref().map(|c| c.pr.clone()),
+                                review_comments,
+                                drafts,
+                            );
+                            app.status = status;
+                            dirty = true;
+                        }
+                    }
+                    Ok(WatchReply::Switched {
+                        generation,
+                        change_id,
+                        client: next_client,
+                        index,
+                        review_ctx: next_ctx,
+                        review_comments,
+                        drafts,
+                        status,
+                    }) => {
+                        watch_busy = false;
+                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if generation == watch_generation {
+                            if let Some(next) = next_client {
+                                active_client = next;
+                            }
+                            review_ctx = next_ctx;
+                            app.set_current_revision(
+                                Some(change_id),
+                                index,
+                                review_ctx.as_ref().map(|c| c.pr.clone()),
+                                review_comments,
+                                drafts,
+                            );
+                            app.status = status;
+                            dirty = true;
+                        }
+                    }
+                    Ok(WatchReply::DraftsSynced {
+                        generation,
+                        drafts,
+                        review_comments,
+                    }) => {
+                        watch_busy = false;
+                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if generation == watch_generation
+                            && app.sync_drafts(drafts, review_comments)
+                        {
+                            dirty = true;
+                        }
+                    }
+                    Ok(WatchReply::Error {
+                        generation,
+                        message,
+                    }) => {
+                        watch_busy = false;
+                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if generation == watch_generation {
+                            app.status = message;
+                            dirty = true;
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if disconnected {
+                watch_worker = None;
+                watch_busy = false;
+            }
+        }
+
+        if let Some(worker) = watch_worker.as_ref()
+            && !watch_busy
+            && Instant::now() >= next_watch
+        {
+            if worker
+                .requests
+                .send(WatchRequest::Check {
+                    generation: watch_generation,
+                })
+                .is_ok()
+            {
+                watch_busy = true;
+            } else {
+                watch_worker = None;
+            }
+        }
+
         if dirty && let Some(term) = terminal.as_mut() {
             hit_regions.clear();
             term.draw(|frame| {
-                draw(frame, client, &mut app, &mut hit_regions);
+                draw(frame, &active_client, &mut app, &mut hit_regions);
             })?;
             dirty = false;
         }
@@ -364,14 +986,36 @@ pub fn run(
         }
 
         if let Some(action) = pending {
+            if matches!(action, PendingAction::Refresh)
+                && let Some(worker) = watch_worker.as_ref()
+            {
+                watch_generation = watch_generation.wrapping_add(1);
+                if worker
+                    .requests
+                    .send(WatchRequest::ForceRefresh {
+                        generation: watch_generation,
+                    })
+                    .is_ok()
+                {
+                    watch_busy = true;
+                    app.status = "Refreshing from GitHub…".into();
+                } else {
+                    watch_worker = None;
+                }
+                dirty = true;
+                continue;
+            }
+
+            let checked_out = matches!(action, PendingAction::OpenCode { checkout: true, .. });
             let needs_terminal_suspend = matches!(action, PendingAction::EditOrReply);
             if needs_terminal_suspend {
                 drop(terminal.take());
                 drop(screen.take());
             }
 
+            watch_generation = watch_generation.wrapping_add(1);
             let outcome = execute_action(
-                client,
+                &active_client,
                 feedback_dir,
                 &mut app,
                 review_ctx.as_ref(),
@@ -383,6 +1027,10 @@ pub fn run(
             match outcome {
                 Ok(msg) => app.status = msg,
                 Err(err) => app.status = format!("Error: {err:#}"),
+            }
+
+            if checked_out {
+                next_watch = Instant::now();
             }
 
             if needs_terminal_suspend {
@@ -443,6 +1091,23 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
                 "Showing all threads (including resolved)".into()
             } else {
                 "Showing unresolved threads".into()
+            };
+        }
+        KeyCode::Char('s')
+            if key.kind == KeyEventKind::Press
+                && app.review_pr.is_none()
+                && app.current_change_id.is_some() =>
+        {
+            app.show_whole_stack = !app.show_whole_stack;
+            let keep = match app.selected() {
+                Some(ListRow::Thread(t)) => Some(t.thread.id.clone()),
+                _ => None,
+            };
+            app.rebuild_rows(keep.as_deref());
+            app.status = if app.show_whole_stack {
+                "Showing feedback for the whole stack".into()
+            } else {
+                "Showing feedback for the current PR".into()
             };
         }
         KeyCode::Char('f') if key.kind == KeyEventKind::Press => {
@@ -736,18 +1401,53 @@ fn draw(frame: &mut Frame, client: &Client, app: &mut AppState, hit_regions: &mu
         })
         .count();
     let staged_resolves = app.drafts.values().filter(|d| d.resolve).count();
-    let mode = if app.review_pr.is_some() {
-        "PR Review Feedback"
+    let title = if let Some(ref pr) = app.review_pr {
+        format!(
+            " PR Review #{} · {} staged comment{}, {} repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+            pr.number,
+            app.review_comments.len(),
+            if app.review_comments.len() == 1 {
+                ""
+            } else {
+                "s"
+            },
+            staged_replies,
+            if staged_replies == 1 { "y" } else { "ies" },
+            staged_resolves,
+            if staged_resolves == 1 { "" } else { "s" },
+        )
+    } else if !app.show_whole_stack
+        && let Some(ref cid) = app.current_change_id
+    {
+        if let Some(group) = app.active_group() {
+            format!(
+                " PR #{} ({}) · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+                group.pr_number,
+                plain_status(&group.bookmark),
+                staged_replies,
+                if staged_replies == 1 { "y" } else { "ies" },
+                staged_resolves,
+                if staged_resolves == 1 { "" } else { "s" },
+            )
+        } else {
+            format!(
+                " No open PR for @ ({}) · {} staged repl{}, {} resolve{} ",
+                short_change_id(cid),
+                staged_replies,
+                if staged_replies == 1 { "y" } else { "ies" },
+                staged_resolves,
+                if staged_resolves == 1 { "" } else { "s" },
+            )
+        }
     } else {
-        "Stack Feedback"
+        format!(
+            " Stack Feedback · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
+            staged_replies,
+            if staged_replies == 1 { "y" } else { "ies" },
+            staged_resolves,
+            if staged_resolves == 1 { "" } else { "s" },
+        )
     };
-    let title = format!(
-        " {mode} · {} staged repl{}, {} resolve{} · Ctrl-Shift-X to publish ",
-        staged_replies,
-        if staged_replies == 1 { "y" } else { "ies" },
-        staged_resolves,
-        if staged_resolves == 1 { "" } else { "s" },
-    );
     frame.render_widget(
         Paragraph::new(title).style(Style::default().add_modifier(Modifier::BOLD)),
         title_area,
@@ -764,11 +1464,13 @@ fn draw(frame: &mut Frame, client: &Client, app: &mut AppState, hit_regions: &mu
     draw_detail(frame, client, app, detail_area, hit_regions);
 
     frame.render_widget(Paragraph::new(plain_status(&app.status)), status_area);
+    let help = if app.review_pr.is_none() && app.current_change_id.is_some() {
+        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open(/checkout) · r: reply · x: resolve · a: all · s: stack/PR · f: refresh · q: quit"
+    } else {
+        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open(/checkout) · r: reply/edit · x: resolve · a: all · f: refresh · q: quit"
+    };
     frame.render_widget(
-        Paragraph::new(
-            "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open(/checkout) · r: reply/edit · x: resolve · a: all · f: refresh · q: quit",
-        )
-        .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
         help_area,
     );
 }
@@ -783,8 +1485,27 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
     }
 
     if app.rows.is_empty() {
+        let empty_msg = if app.review_pr.is_none()
+            && !app.show_whole_stack
+            && let Some(ref cid) = app.current_change_id
+        {
+            if let Some(group) = app.active_group() {
+                format!(
+                    "No unresolved feedback threads for PR #{} ({}).\nPress `a` to include resolved threads, `s` to show the whole stack, or `f` to refresh.",
+                    group.pr_number,
+                    plain_status(&group.bookmark)
+                )
+            } else {
+                format!(
+                    "No open PR for current revision ({}).\nMove @ to a bookmarked PR revision, press `s` to show the whole stack, or `f` to refresh.",
+                    short_change_id(cid)
+                )
+            }
+        } else {
+            "No unresolved feedback threads found.\nPress `a` to include resolved threads or `f` to refresh.".into()
+        };
         frame.render_widget(
-            Paragraph::new("No unresolved feedback threads found.\nPress `a` to include resolved threads or `f` to refresh.")
+            Paragraph::new(empty_msg)
                 .style(Style::default().fg(Color::DarkGray))
                 .wrap(Wrap { trim: true }),
             inner,
@@ -1656,7 +2377,14 @@ mod tests {
 
     #[test]
     fn vim_navigation_and_focus_cycling_trigger_active_item_with_space() {
-        let mut app = AppState::new(sample_index(), HashMap::new(), None, Vec::new(), false);
+        let mut app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            None,
+            Vec::new(),
+            None,
+            false,
+        );
         assert_eq!(app.selected_row, Some(1));
         assert_eq!(app.focus, FocusTarget::Snippet);
 
@@ -1726,5 +2454,109 @@ mod tests {
                 .iter()
                 .any(|s| s.content == "// note" && s.style.fg == Some(Color::DarkGray))
         );
+    }
+
+    fn multi_pr_index() -> FeedbackIndex {
+        let mut index = sample_index();
+        index.groups.push(IndexedGroup {
+            bookmark: "feat-b".into(),
+            change_id: "chg2".into(),
+            commit_id: "com2".into(),
+            pr_number: 11,
+            pr_title: "Follow-up feature".into(),
+            pr_url: "https://github.com/org/repo/pull/11".into(),
+            head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            threads: vec![ReviewThread {
+                id: "PRRT_3".into(),
+                is_resolved: false,
+                is_outdated: false,
+                is_collapsed: false,
+                path: "src/other.rs".into(),
+                line: Some(42),
+                original_line: Some(42),
+                start_line: None,
+                diff_side: "RIGHT".into(),
+                comments: vec![ThreadComment {
+                    id: "C3".into(),
+                    database_id: Some(3),
+                    author: "carol".into(),
+                    body: "Handle empty input".into(),
+                    created_at: "2026-01-02T00:00:00Z".into(),
+                    url: String::new(),
+                }],
+                pr_number: 11,
+                bookmark: "feat-b".into(),
+                head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            }],
+        });
+        index
+    }
+
+    #[test]
+    fn current_revision_filters_own_stack_and_updates_when_workspace_moves() {
+        let index = multi_pr_index();
+        let mut app = AppState::new(
+            index.clone(),
+            HashMap::new(),
+            None,
+            Vec::new(),
+            Some("chg1".into()),
+            false,
+        );
+
+        // Initially scoped to PR #10 (chg1): 1 header + 2 threads.
+        assert_eq!(app.active_group().map(|g| g.pr_number), Some(10));
+        assert_eq!(app.rows.len(), 3);
+        assert!(matches!(
+            app.selected(),
+            Some(ListRow::Thread(t)) if t.pr_number == 10 && t.thread.id == "PRRT_1"
+        ));
+
+        // Move workspace to PR #11 (chg2): 1 header + 1 thread.
+        app.set_current_revision(
+            Some("chg2".into()),
+            index.clone(),
+            None,
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert_eq!(app.active_group().map(|g| g.pr_number), Some(11));
+        assert_eq!(app.rows.len(), 2);
+        assert!(matches!(
+            app.selected(),
+            Some(ListRow::Thread(t)) if t.pr_number == 11 && t.thread.id == "PRRT_3"
+        ));
+
+        // Toggle `s` to show the whole stack: both PR headers + all 3 threads.
+        let mut pending = None;
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &mut pending,
+        );
+        assert!(app.show_whole_stack);
+        assert_eq!(app.rows.len(), 5);
+        assert!(matches!(
+            app.selected(),
+            Some(ListRow::Thread(t)) if t.thread.id == "PRRT_3"
+        ));
+
+        // Toggle `s` back to current PR, then move to a revision with no open PR.
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &mut pending,
+        );
+        assert!(!app.show_whole_stack);
+        app.set_current_revision(
+            Some("unbookmarked1234".into()),
+            index,
+            None,
+            Vec::new(),
+            HashMap::new(),
+        );
+        assert!(app.active_group().is_none());
+        assert!(app.rows.is_empty());
+        assert!(app.selected().is_none());
     }
 }

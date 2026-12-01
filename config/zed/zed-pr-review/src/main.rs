@@ -1216,15 +1216,18 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
                         threads,
                     }],
                 };
+                let initial_change_id = entry.change_id.clone();
                 let review_ctx = ReviewContext {
                     draft_dir: state.join(draft_key(&entry.pr)),
                     pr: entry.pr,
                 };
                 return feedback_view::run(
                     &client,
+                    &state,
                     &fb_dir,
                     index,
                     Some(review_ctx),
+                    Some(initial_change_id),
                     None,
                     None,
                     *top_all,
@@ -1238,11 +1241,20 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
             let index =
                 feedback::fetch_stack_feedback(&client, cli.pr.as_deref(), top_revset.as_deref())?;
             feedback::save_index(&fb_dir, &index)?;
+            let initial_change_id = if cli.pr.is_none() && top_revset.is_none() {
+                review_stack::current_revision_readonly(&root)
+                    .ok()
+                    .map(|rev| rev.change_id)
+            } else {
+                None
+            };
             feedback_view::run(
                 &client,
+                &state,
                 &fb_dir,
                 index,
                 None,
+                initial_change_id,
                 cli.pr.as_deref(),
                 top_revset.as_deref(),
                 *top_all,

@@ -173,6 +173,13 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
     Ok(target_entry)
 }
 
+/// Look up the active `ReviewEntry` matching a `jj` change ID, if any.
+pub fn review_entry_for_change(state: &Path, change_id: &str) -> Option<ReviewEntry> {
+    load_all_entries(state)
+        .into_iter()
+        .find(|entry| entry.change_id == change_id)
+}
+
 /// Inspect `jj`'s `@` and return the matching `ReviewEntry` if `@` is on a review revision.
 pub fn current_review(root: &Path, state: &Path) -> Result<Option<(ReviewEntry, CurrentRevision)>> {
     let entries = load_all_entries(state);
@@ -283,6 +290,29 @@ pub fn current_revision(root: &Path) -> Result<CurrentRevision> {
         ],
         "inspect jj @ revision",
     )?;
+    parse_current_revision(&output)
+}
+
+/// Read-only `@` lookup for background polling (`--ignore-working-copy --at-operation=@`).
+pub fn current_revision_readonly(root: &Path) -> Result<CurrentRevision> {
+    let output = run_jj(
+        root,
+        &[
+            "--ignore-working-copy",
+            "--at-operation=@",
+            "log",
+            "-r",
+            "@",
+            "--no-graph",
+            "-T",
+            r#"change_id ++ "\t" ++ commit_id ++ "\n""#,
+        ],
+        "inspect jj @ revision",
+    )?;
+    parse_current_revision(&output)
+}
+
+fn parse_current_revision(output: &str) -> Result<CurrentRevision> {
     let line = output
         .lines()
         .next()
