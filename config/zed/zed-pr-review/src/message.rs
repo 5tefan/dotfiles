@@ -48,6 +48,32 @@ pub fn format_agent_body(raw: &str) -> Result<String> {
     Ok(out)
 }
 
+pub fn comment_template(comment: &Comment, blob: &[u8]) -> Result<String> {
+    let mut template = String::from("\n\n");
+    reference(
+        &mut template,
+        "Write your inline comment above. Leaving it blank cancels.",
+    );
+    reference(
+        &mut template,
+        "Lines starting with #| are removed before saving.",
+    );
+    reference(
+        &mut template,
+        "Reference only: > marks selected lines, with up to five context lines on each side.",
+    );
+    reference(&mut template, "");
+    let start = comment.start_line as usize;
+    let end = comment.line as usize;
+    reference(
+        &mut template,
+        &format!("{}:{}–{} RIGHT", comment.path, start, end),
+    );
+    reference(&mut template, "");
+    append_code_context(&mut template, blob, start, end, "Selected lines")?;
+    Ok(template)
+}
+
 pub fn review_template(
     comments: &[Comment],
     mut read_blob: impl FnMut(&str) -> Result<Vec<u8>>,
@@ -76,23 +102,8 @@ pub fn review_template(
     for (index, comment) in comments.iter().enumerate() {
         let blob = read_blob(&comment.path)
             .with_context(|| format!("Cannot load context for comment {}", index + 1))?;
-        let content = std::str::from_utf8(&blob).context("Comment context must be UTF-8 text")?;
-        let content = content.replace("\r\n", "\n");
-        ensure!(
-            !content.contains(['\0', '\r']),
-            "Comment context contains NUL or bare CR characters"
-        );
-        let lines: Vec<_> = content.lines().collect();
         let start = comment.start_line as usize;
         let end = comment.line as usize;
-        ensure!(
-            start > 0 && start <= end && end <= lines.len(),
-            "Comment {} is outside the pinned file",
-            index + 1
-        );
-        let first = start.saturating_sub(CONTEXT_LINES).max(1);
-        let last = end.saturating_add(CONTEXT_LINES).min(lines.len());
-        let width = last.to_string().len();
         reference(&mut template, "");
         reference(
             &mut template,
@@ -105,17 +116,13 @@ pub fn review_template(
             ),
         );
         reference(&mut template, "");
-        for row in first..=last {
-            let marker = if (start..=end).contains(&row) {
-                '>'
-            } else {
-                ' '
-            };
-            reference(
-                &mut template,
-                &format!("{marker} {row:>width$} | {}", lines[row - 1]),
-            );
-        }
+        append_code_context(
+            &mut template,
+            &blob,
+            start,
+            end,
+            &format!("Comment {}", index + 1),
+        )?;
         reference(&mut template, "");
         reference(
             &mut template,
@@ -128,6 +135,41 @@ pub fn review_template(
         reference(&mut template, &comment.body);
     }
     Ok(template)
+}
+
+fn append_code_context(
+    template: &mut String,
+    blob: &[u8],
+    start: usize,
+    end: usize,
+    label: &str,
+) -> Result<()> {
+    let content = std::str::from_utf8(blob).context("Comment context must be UTF-8 text")?;
+    let content = content.replace("\r\n", "\n");
+    ensure!(
+        !content.contains(['\0', '\r']),
+        "Comment context contains NUL or bare CR characters"
+    );
+    let lines: Vec<_> = content.lines().collect();
+    ensure!(
+        start > 0 && start <= end && end <= lines.len(),
+        "{label} is outside the pinned file"
+    );
+    let first = start.saturating_sub(CONTEXT_LINES).max(1);
+    let last = end.saturating_add(CONTEXT_LINES).min(lines.len());
+    let width = last.to_string().len();
+    for row in first..=last {
+        let marker = if (start..=end).contains(&row) {
+            '>'
+        } else {
+            ' '
+        };
+        reference(
+            template,
+            &format!("{marker} {row:>width$} | {}", lines[row - 1]),
+        );
+    }
+    Ok(())
 }
 
 // Prefix every physical line, including lines embedded in paths or comment bodies.
@@ -280,6 +322,25 @@ mod tests {
         assert_eq!(formatted, expected);
         // Idempotent: formatting already-formatted agent text does not double-quote or double-sign.
         assert_eq!(format_agent_body(&formatted).unwrap(), expected);
+    }
+
+    #[test]
+    fn comment_template_shows_selected_context_and_strips_cleanly() {
+        let content = (1..=20)
+            .map(|line| format!("source {line}\n"))
+            .collect::<String>();
+        let template = comment_template(&comment(7, 9), content.as_bytes()).unwrap();
+        assert!(template.starts_with("\n\n#|"));
+        assert!(template.contains("#| src/example.rs:7–9 RIGHT\n"));
+        for row in 2..=14 {
+            let marker = if (7..=9).contains(&row) { '>' } else { ' ' };
+            assert!(template.contains(&format!("#| {marker} {row:>2} | source {row}\n")));
+        }
+        assert!(!template.contains("| source 1\n"));
+        assert!(!template.contains("| source 15\n"));
+        assert!(review_summary(&template).trim().is_empty());
+        let edited = format!("Please simplify this.\n{template}");
+        assert_eq!(review_summary(&edited).trim(), "Please simplify this.");
     }
 
     #[test]

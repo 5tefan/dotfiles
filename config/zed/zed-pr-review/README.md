@@ -83,7 +83,7 @@ When you are working on your own branches, `jj` and `jj l` hide `review/*` commi
 1. Select a continuous, nonblank excerpt in an editor buffer while `@` is on a review revision.
 2. Press **Ctrl-Shift-C**.
 3. The CLI verifies that `@` matches the unmodified review revision, checks that the file on disk matches `head_sha`, and validates that the selected lines fall within a RIGHT-side hunk of the cached PR patch.
-4. Type your comment and press **Ctrl-D** on an empty line (or **Ctrl-C** / blank input to cancel).
+4. Zed opens a Markdown buffer with `#|` reference lines showing the selected code and surrounding context. Type your comment above the `#|` lines, then save and close the tab to save it locally (leave it blank to cancel).
 
 Comments are stored locally under `scratch/zed-pr-review/<draft_key>/draft.json`. You can move up and down the stack freely, drafting comments across multiple PRs before submitting any of them.
 
@@ -108,7 +108,7 @@ Common options:
 - `--repo <OWNER/REPO|HOST/OWNER/REPO>` — explicit repository
 - `--state-dir <PATH>` — override state directory (default: `REPO_ROOT/scratch/zed-pr-review`)
 - `--draft-dir <PATH>` — operate directly on a saved draft directory (`list`, `edit`, `remove`, `discard`, `recover`)
-- `--editor <CMD>` — editor command for review summaries and comment edits
+- `--editor <CMD>` — editor command for review summaries, inline comments, and comment edits
 
 Subcommands:
 

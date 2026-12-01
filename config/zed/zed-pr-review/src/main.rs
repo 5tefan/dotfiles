@@ -11,7 +11,7 @@ use zed_pr_review::feedback_view::{self, ReviewContext};
 use zed_pr_review::github::{
     Client, checkout_sha, parse_pr_number, workspace_git_dir, workspace_root,
 };
-use zed_pr_review::message::{review_summary, review_template};
+use zed_pr_review::message::{comment_template, review_summary, review_template};
 use zed_pr_review::model::{Comment, PullRequest};
 use zed_pr_review::push::{self, PushOptions};
 use zed_pr_review::ready;
@@ -45,7 +45,7 @@ struct Cli {
     /// Operate directly on one saved draft directory (list, edit, remove, discard, recover)
     #[arg(long, global = true)]
     draft_dir: Option<PathBuf>,
-    /// Editor command used for review summaries and comment edits
+    /// Editor command used for review summaries, inline comments, and comment edits
     #[arg(long, global = true)]
     editor: Option<String>,
     #[command(subcommand)]
@@ -979,13 +979,18 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
         validated.start_line,
         validated.line
     );
-    println!("Selected text:\n{}", printable(&validated.selected_text));
     println!(
-        "{} comments saved. Write your comment; finish with Ctrl-D on an empty line. Ctrl-C cancels.",
+        "{} comments saved. Save and close the message tab to save this comment. A blank message cancels.",
         draft.comments.len()
     );
     io::stdout().flush()?;
-    let body = read_stdin()?;
+    let template = comment_template(&validated, &blob)?;
+    let body = review_summary(&edit_message(
+        &store,
+        cli.editor.as_deref(),
+        &template,
+        "comment",
+    )?);
     if body.trim().is_empty() {
         println!("Blank comment: cancelled. Existing comments kept.");
         return Ok(());

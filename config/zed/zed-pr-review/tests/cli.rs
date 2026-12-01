@@ -307,7 +307,22 @@ sys.exit(1)
         write_executable(&bin_dir.join("gh"), &gh_script)?;
 
         let editor = bin_dir.join("fake-editor");
-        write_executable(&editor, "#!/bin/sh\nprintf 'LGTM from test\\n' > \"$1\"\n")?;
+        write_executable(
+            &editor,
+            r#"#!/bin/sh
+if [ -n "${TEST_EDITOR_CAPTURE+x}" ]; then
+    cp "$1" "$TEST_EDITOR_CAPTURE"
+fi
+if [ -n "${TEST_EDITOR_BODY+x}" ]; then
+    tmp="$1.tmp"
+    printf '%s\n' "$TEST_EDITOR_BODY" > "$tmp"
+    cat "$1" >> "$tmp"
+    mv "$tmp" "$1"
+else
+    printf 'LGTM from test\n' > "$1"
+fi
+"#,
+        )?;
 
         Ok(Self {
             _temp: temp,
@@ -399,17 +414,20 @@ fn full_stack_open_navigate_comment_submit_badges_and_close() -> Result<()> {
     assert_eq!(fs::read_to_string(fx.root.join("two.txt"))?, "gamma\n");
     assert!(!fx.root.join("three.txt").exists());
 
-    // 2. Comment locally on PR #101 (must make zero gh calls).
+    // 2. Comment locally on PR #101 via editor (must make zero gh calls).
     let calls_before = fx.gh_call_count();
     let one_path = fx.root.join("one.txt");
+    let captured_template = fx._temp.path().join("comment-template.md");
     let c1 = fx.run_cli(
-        &["comment"],
-        "nit on alpha\n",
+        &["--editor", fx.editor.to_str().unwrap(), "comment"],
+        "",
         &[
             ("ZED_FILE", one_path.to_str().unwrap()),
             ("ZED_ROW", "1"),
             ("ZED_COLUMN", "1"),
             ("ZED_SELECTED_TEXT", "alpha"),
+            ("TEST_EDITOR_BODY", "nit on alpha"),
+            ("TEST_EDITOR_CAPTURE", captured_template.to_str().unwrap()),
         ],
     )?;
     assert!(
@@ -418,6 +436,38 @@ fn full_stack_open_navigate_comment_submit_badges_and_close() -> Result<()> {
         String::from_utf8_lossy(&c1.stderr)
     );
     assert_eq!(fx.gh_call_count(), calls_before, "comment must be offline");
+    let template_text = fs::read_to_string(&captured_template)?;
+    assert!(
+        template_text.contains("#| one.txt:1–1 RIGHT\n"),
+        "expected selected location in comment template:\n{template_text}"
+    );
+    assert!(
+        template_text.contains("#| > 1 | alpha\n"),
+        "expected selected line in comment template:\n{template_text}"
+    );
+
+    // Leaving the editor buffer blank (only #| reference lines) cancels without saving.
+    let blank = fx.run_cli(
+        &["--editor", fx.editor.to_str().unwrap(), "comment"],
+        "",
+        &[
+            ("ZED_FILE", one_path.to_str().unwrap()),
+            ("ZED_ROW", "1"),
+            ("ZED_COLUMN", "1"),
+            ("ZED_SELECTED_TEXT", "alpha"),
+            ("TEST_EDITOR_BODY", ""),
+        ],
+    )?;
+    assert!(
+        blank.status.success(),
+        "blank comment failed: {}",
+        String::from_utf8_lossy(&blank.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&blank.stdout).contains("Blank comment: cancelled."),
+        "expected blank cancellation message, got: {}",
+        String::from_utf8_lossy(&blank.stdout)
+    );
 
     // 3. Move up the stack with `sf`, comment locally on PR #102.
     let sf = fx.run_cli(&["sf"], "", &[])?;
@@ -432,13 +482,14 @@ fn full_stack_open_navigate_comment_submit_badges_and_close() -> Result<()> {
     );
     let three_path = fx.root.join("three.txt");
     let c2 = fx.run_cli(
-        &["comment"],
-        "comment on delta\n",
+        &["--editor", fx.editor.to_str().unwrap(), "comment"],
+        "",
         &[
             ("ZED_FILE", three_path.to_str().unwrap()),
             ("ZED_ROW", "1"),
             ("ZED_COLUMN", "1"),
             ("ZED_SELECTED_TEXT", "delta"),
+            ("TEST_EDITOR_BODY", "comment on delta"),
         ],
     )?;
     assert!(
@@ -452,13 +503,14 @@ fn full_stack_open_navigate_comment_submit_badges_and_close() -> Result<()> {
     assert!(sb.status.success());
     let two_path = fx.root.join("two.txt");
     let c3 = fx.run_cli(
-        &["comment"],
-        "second comment on pr101\n",
+        &["--editor", fx.editor.to_str().unwrap(), "comment"],
+        "",
         &[
             ("ZED_FILE", two_path.to_str().unwrap()),
             ("ZED_ROW", "1"),
             ("ZED_COLUMN", "1"),
             ("ZED_SELECTED_TEXT", "gamma"),
+            ("TEST_EDITOR_BODY", "second comment on pr101"),
         ],
     )?;
     assert!(c3.status.success());
@@ -788,14 +840,15 @@ fn comment_works_when_workspace_root_is_reached_through_a_symlink() -> Result<()
     let aliased_file = alias_root.join("one.txt");
 
     let ok = fx.run_cli(
-        &["comment"],
-        "comment via symlinked root\n",
+        &["--editor", fx.editor.to_str().unwrap(), "comment"],
+        "",
         &[
             ("ZED_WORKTREE_ROOT", alias_root.to_str().unwrap()),
             ("ZED_FILE", aliased_file.to_str().unwrap()),
             ("ZED_ROW", "1"),
             ("ZED_COLUMN", "1"),
             ("ZED_SELECTED_TEXT", "alpha"),
+            ("TEST_EDITOR_BODY", "comment via symlinked root"),
         ],
     )?;
     assert!(
