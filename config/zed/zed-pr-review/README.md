@@ -124,7 +124,7 @@ Subcommands:
 - `cancel [--yes]` — archive and clear the current PR's local draft
 - `submit-comment` / `approve` / `request-changes` — submit a review directly from the CLI
 - `list [--json]` — show saved comments, submission receipt, and recovery state
-- `edit <INDEX>` / `remove <INDEX>` — edit or delete a saved comment (1-based index)
+- `edit <INDEX> [--body <TEXT|-> | --body-file <PATH>] [--agent]` / `remove <INDEX>` — edit or delete a saved comment (1-based index; works offline with `--pr <N>` on an active review stack)
 - `discard [--yes]` — archive and clear a local draft
 - `recover [--retry]` — reconcile an uncertain submission against GitHub before retrying
 - `ready [--reviewer <USER|ORG/TEAM>]` — mark the current PR ready for review

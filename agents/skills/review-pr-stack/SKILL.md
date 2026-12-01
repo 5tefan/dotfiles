@@ -28,6 +28,7 @@ Both modes are **strictly local only**, with no exceptions:
 
 1. **Inspect the active review stack**
    Run:
+
    ```sh
    ~/.config/zed/zed-pr-review/target/release/zed-pr-review review-info --json
    ```
@@ -65,6 +66,16 @@ Both modes are **strictly local only**, with no exceptions:
        --body "<RAW MARKDOWN>"
      ```
      For multi-line Markdown or code blocks, prefer `--body-file <PATH>` or `--body -` (reading from stdin) to avoid shell-quoting issues. Omit `--start-line` for single-line comments.
+   - To revise or delete an existing agent-authored draft comment (or a human comment when the user explicitly asks), use `edit` or `remove` with `--pr <N>` and the 1-based index from `list --pr <N> --json`:
+     ```sh
+     ~/.config/zed/zed-pr-review/target/release/zed-pr-review edit \
+       --agent \
+       --pr <N> \
+       <INDEX> \
+       --body "<RAW MARKDOWN>"
+     ~/.config/zed/zed-pr-review/target/release/zed-pr-review remove --pr <N> <INDEX>
+     ```
+     `edit` also accepts `--body-file <PATH>` and `--body -` (reading from stdin).
 
 ---
 
@@ -72,9 +83,11 @@ Both modes are **strictly local only**, with no exceptions:
 
 1. **Fetch and read unresolved threads**
    Run:
+
    ```sh
    ~/.config/zed/zed-pr-review/target/release/zed-pr-review feedback list --json
    ```
+
    (Use `--cached` if you just fetched and only need to re-read local state, or run `feedback fetch` first.)
    Each JSON item includes `index`, `bookmark`, `change_id`, `pr_number`, `pr_url`, `thread` (with `id`, `path`, `line`, `original_line`, `is_outdated`, `is_resolved`, and `comments`), `staged_reply`, `staged_reply_agent`, and `staged_resolve`.
 

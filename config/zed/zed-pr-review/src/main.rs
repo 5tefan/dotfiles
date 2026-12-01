@@ -155,7 +155,18 @@ enum Action {
         json: bool,
     },
     /// Edit a saved comment (1-based index)
-    Edit { index: usize },
+    Edit {
+        index: usize,
+        /// Replacement comment body text (use `-` to read from stdin)
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        /// Read replacement comment body text from a file
+        #[arg(long, conflicts_with = "body")]
+        body_file: Option<PathBuf>,
+        /// Mark comment as agent-authored (rendered as blockquote + `\- an agent` when posted to GitHub)
+        #[arg(long)]
+        agent: bool,
+    },
     /// Remove a saved comment (1-based index)
     Remove { index: usize },
     /// Archive and clear the local draft for the current PR
@@ -434,8 +445,14 @@ fn run(cli: Cli) -> Result<()> {
         let git_dir = workspace_git_dir(&root)?;
         let state_dir = prepare_directory(&root, &git_dir, &requested_state, None)?;
         workspace_lock = Some(Store::at(&state_dir.join("workspace"))?);
-        let (client, current, review_entry) = if matches!(cli.command, Action::List { .. })
-            && let Some(entry) = resolve_active_review_entry(&cli, &root, &state_dir)?
+        let (client, current, review_entry) = if matches!(
+            cli.command,
+            Action::List { .. }
+                | Action::Edit { .. }
+                | Action::Remove { .. }
+                | Action::Discard { .. }
+        ) && let Some(entry) =
+            resolve_active_review_entry(&cli, &root, &state_dir)?
         {
             let client = Client {
                 root: root.clone(),
@@ -504,21 +521,38 @@ fn run(cli: Cli) -> Result<()> {
             cli.editor.as_deref(),
         )?,
         Action::List { json } => list(&draft, &store.directory, json)?,
-        Action::Edit { index } => {
+        Action::Edit {
+            index,
+            body,
+            body_file,
+            agent,
+        } => {
             draft.editable()?;
             let offset = comment_index(index, &draft.comments)?;
-            let body = edit_message(
-                &store,
-                cli.editor.as_deref(),
-                &draft.comments[offset].body,
-                "comment",
-            )?;
-            if body.trim().is_empty() {
-                println!("Blank comment: edit cancelled. Original comment kept.");
-            } else {
-                draft.comments[offset].body = body.trim().to_owned();
+            if body.is_some() || body_file.is_some() {
+                let raw = read_body_input(body.as_deref(), body_file.as_deref())?
+                    .context("Missing replacement comment body")?;
+                let trimmed = trim_blank_edges(&raw);
+                ensure!(!trimmed.is_empty(), "Comment body must not be blank");
+                draft.comments[offset].body = trimmed;
+                draft.comments[offset].agent |= agent;
                 store.save(&draft)?;
                 println!("Updated comment {index} locally.");
+            } else {
+                let edited = edit_message(
+                    &store,
+                    cli.editor.as_deref(),
+                    &draft.comments[offset].body,
+                    "comment",
+                )?;
+                if edited.trim().is_empty() {
+                    println!("Blank comment: edit cancelled. Original comment kept.");
+                } else {
+                    draft.comments[offset].body = edited.trim().to_owned();
+                    draft.comments[offset].agent |= agent;
+                    store.save(&draft)?;
+                    println!("Updated comment {index} locally.");
+                }
             }
         }
         Action::Remove { index } => {

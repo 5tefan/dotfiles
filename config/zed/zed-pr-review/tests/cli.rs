@@ -825,3 +825,166 @@ fn comment_works_when_workspace_root_is_reached_through_a_symlink() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn edit_and_remove_work_offline_on_active_review_stack() -> Result<()> {
+    let fx = StackFixture::new()?;
+
+    // Open PR #101 (squashed 2-commit review revision); PR #102 is stacked above it.
+    let open = fx.run_cli(&["--pr", "101", "open"], "", &[])?;
+    assert!(
+        open.status.success(),
+        "open failed: {}",
+        String::from_utf8_lossy(&open.stderr)
+    );
+    let at_before = jj_output(
+        &fx.root,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+    )?;
+
+    // Reset gh call log to verify edit/remove stay completely offline.
+    fs::write(&fx.gh_calls, "")?;
+
+    // Draft one agent comment on PR #101 and one on PR #102.
+    let c101 = fx.run_cli(
+        &[
+            "comment",
+            "--agent",
+            "--pr",
+            "101",
+            "--path",
+            "one.txt",
+            "--line",
+            "1",
+            "--body",
+            "Initial 101 comment",
+        ],
+        "",
+        &[],
+    )?;
+    assert!(
+        c101.status.success(),
+        "{}",
+        String::from_utf8_lossy(&c101.stderr)
+    );
+
+    let c102 = fx.run_cli(
+        &[
+            "comment",
+            "--agent",
+            "--pr",
+            "102",
+            "--path",
+            "three.txt",
+            "--line",
+            "1",
+            "--body",
+            "Initial 102 comment",
+        ],
+        "",
+        &[],
+    )?;
+    assert!(
+        c102.status.success(),
+        "{}",
+        String::from_utf8_lossy(&c102.stderr)
+    );
+
+    // Edit PR #102 comment non-interactively via --body while @ stays on PR #101.
+    let edit102 = fx.run_cli(
+        &[
+            "edit",
+            "--pr",
+            "102",
+            "1",
+            "--agent",
+            "--body",
+            "Revised 102 comment",
+        ],
+        "",
+        &[],
+    )?;
+    assert!(
+        edit102.status.success(),
+        "edit --pr 102 failed: {}",
+        String::from_utf8_lossy(&edit102.stderr)
+    );
+    let list102 = fx.run_cli(&["list", "--pr", "102", "--json"], "", &[])?;
+    let list102_json: serde_json::Value = serde_json::from_slice(&list102.stdout)?;
+    assert_eq!(list102_json["comments"][0]["body"], "Revised 102 comment");
+    assert_eq!(list102_json["comments"][0]["agent"], true);
+
+    // Edit PR #101 comment via --body-file (preserves agent flag) and then via --body -.
+    let body_file = fx._temp.path().join("edited_101.md");
+    fs::write(&body_file, "\nEdited via file\n\n")?;
+    let edit101_file = fx.run_cli(
+        &[
+            "edit",
+            "--pr",
+            "101",
+            "1",
+            "--body-file",
+            body_file.to_str().unwrap(),
+        ],
+        "",
+        &[],
+    )?;
+    assert!(
+        edit101_file.status.success(),
+        "edit --pr 101 --body-file failed: {}",
+        String::from_utf8_lossy(&edit101_file.stderr)
+    );
+    let list101 = fx.run_cli(&["list", "--pr", "101", "--json"], "", &[])?;
+    let list101_json: serde_json::Value = serde_json::from_slice(&list101.stdout)?;
+    assert_eq!(list101_json["comments"][0]["body"], "Edited via file");
+    assert_eq!(list101_json["comments"][0]["agent"], true);
+
+    let edit101_stdin = fx.run_cli(&["edit", "1", "--body", "-"], "Edited via stdin\n", &[])?;
+    assert!(
+        edit101_stdin.status.success(),
+        "edit 1 --body - failed: {}",
+        String::from_utf8_lossy(&edit101_stdin.stderr)
+    );
+    let list101 = fx.run_cli(&["list", "--pr", "101", "--json"], "", &[])?;
+    let list101_json: serde_json::Value = serde_json::from_slice(&list101.stdout)?;
+    assert_eq!(list101_json["comments"][0]["body"], "Edited via stdin");
+    assert_eq!(list101_json["comments"][0]["agent"], true);
+
+    // Blank non-interactive body is rejected.
+    let blank_edit = fx.run_cli(&["edit", "--pr", "101", "1", "--body", "   \n"], "", &[])?;
+    assert!(!blank_edit.status.success());
+
+    // Remove comments on both PR #102 and PR #101 via --pr without failing on squashed commits.
+    let rm102 = fx.run_cli(&["remove", "--pr", "102", "1"], "", &[])?;
+    assert!(
+        rm102.status.success(),
+        "remove --pr 102 failed: {}",
+        String::from_utf8_lossy(&rm102.stderr)
+    );
+    let list102 = fx.run_cli(&["list", "--pr", "102", "--json"], "", &[])?;
+    let list102_json: serde_json::Value = serde_json::from_slice(&list102.stdout)?;
+    assert_eq!(list102_json["comments"].as_array().unwrap().len(), 0);
+
+    let rm101 = fx.run_cli(&["remove", "--pr", "101", "1"], "", &[])?;
+    assert!(
+        rm101.status.success(),
+        "remove --pr 101 failed: {}",
+        String::from_utf8_lossy(&rm101.stderr)
+    );
+    let list101 = fx.run_cli(&["list", "--pr", "101", "--json"], "", &[])?;
+    let list101_json: serde_json::Value = serde_json::from_slice(&list101.stdout)?;
+    assert_eq!(list101_json["comments"].as_array().unwrap().len(), 0);
+
+    // Verify @ did not move and no GitHub calls were made.
+    let at_after = jj_output(
+        &fx.root,
+        &["log", "-r", "@", "--no-graph", "-T", "commit_id"],
+    )?;
+    assert_eq!(at_before, at_after);
+    assert!(
+        fs::read_to_string(&fx.gh_calls)?.trim().is_empty(),
+        "offline edit/remove unexpectedly called gh"
+    );
+
+    Ok(())
+}
