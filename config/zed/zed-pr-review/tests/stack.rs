@@ -61,7 +61,7 @@ fn discovery(current: &Value, pages: Vec<Vec<Value>>, mut connected: Vec<Value>)
     let mut steps = vec![
         user(),
         read(current),
-        json!({"endpoint": format!("repos/{REPO}/pulls?state=open&per_page=100"), "pages": true, "body": pages}),
+        json!({"endpoint": format!("repos/{REPO}/pulls?state=open&sort=created&direction=asc&per_page=100"), "pages": true, "body": pages}),
     ];
     connected.sort_by_key(|p| p["number"].as_u64().unwrap());
     steps.extend(connected.iter().map(read));
@@ -787,13 +787,30 @@ fn stale_parent_base_relationships_are_rejected() -> Result<()> {
 #[test]
 fn duplicate_pages_ambiguous_parents_and_cycles_are_rejected() -> Result<()> {
     let current = pr(2, "next", "topic", 20, 10);
+    let unrelated = pr(99, "unrelated", "main", 99, 1);
+    // Identical page-boundary duplicates (from concurrent PR opens/reopens) are deduplicated.
+    let result = success(plan(
+        &current,
+        vec![
+            vec![current.clone(), unrelated.clone()],
+            vec![unrelated, current.clone()],
+        ],
+        vec![current.clone()],
+    ))?;
+    assert_eq!(result["current"], 2);
+
+    // Conflicting duplicates (head/base/deleted state changed between pages) are rejected.
+    let changed = pr(2, "next", "topic", 21, 10);
     rejected(
-        plan(
-            &current,
-            vec![vec![current.clone()], vec![current.clone()]],
-            vec![],
-        ),
-        "Duplicate PR #2",
+        plan(&current, vec![vec![current.clone()], vec![changed]], vec![]),
+        "Conflicting duplicate PR #2",
+    )?;
+    let mut deleted = current.clone();
+    deleted["head"]["repo"] = Value::Null;
+    deleted["head"]["sha"] = Value::Null;
+    rejected(
+        plan(&current, vec![vec![current.clone()], vec![deleted]], vec![]),
+        "Conflicting duplicate PR #2",
     )?;
     let parent1 = pr(1, "topic", "main", 10, 1);
     let parent2 = pr(3, "topic", "main", 10, 1);

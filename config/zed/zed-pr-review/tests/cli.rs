@@ -267,7 +267,7 @@ if args and args[0] == "api":
     if endpoint == "user":
         print(json.dumps({{"login": "stefan"}}))
         sys.exit(0)
-    if endpoint == "repos/owner/project/pulls?state=open&per_page=100":
+    if endpoint == "repos/owner/project/pulls?state=open&sort=created&direction=asc&per_page=100":
         out = [ctrl["pulls"]] if slurp else ctrl["pulls"]
         print(json.dumps(out))
         sys.exit(0)

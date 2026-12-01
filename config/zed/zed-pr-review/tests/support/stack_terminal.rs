@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const PULLS: &str = "repos/acme/widgets/pulls?state=open&per_page=100";
+const PULLS: &str = "repos/acme/widgets/pulls?state=open&sort=created&direction=asc&per_page=100";
 
 fn env_path(name: &str) -> Result<PathBuf> {
     std::env::var_os(name)

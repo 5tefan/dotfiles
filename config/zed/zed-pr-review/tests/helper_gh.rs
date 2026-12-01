@@ -449,7 +449,7 @@ fn discovery_patches_pr_overrides_pages_and_malformed_outputs_are_preserved() ->
     fixture.configure("pulls_pages", json!([[23, {"malformed": true}], [19, 17]]))?;
     let pages = value(fixture.api(
         "GET",
-        "repos/acme/widgets/pulls?state=open&per_page=100",
+        "repos/acme/widgets/pulls?state=open&sort=created&direction=asc&per_page=100",
         true,
         None,
     )?)?;
@@ -462,7 +462,7 @@ fn discovery_patches_pr_overrides_pages_and_malformed_outputs_are_preserved() ->
         fixture
             .api(
                 "GET",
-                "repos/acme/widgets/pulls?state=open&per_page=100",
+                "repos/acme/widgets/pulls?state=open&sort=created&direction=asc&per_page=100",
                 true,
                 None
             )?
@@ -478,7 +478,7 @@ fn discovery_patches_pr_overrides_pages_and_malformed_outputs_are_preserved() ->
         api_args("GET", ROOT, false, false),
         api_args(
             "GET",
-            "repos/acme/widgets/pulls?state=open&per_page=100",
+            "repos/acme/widgets/pulls?state=open&sort=created&direction=asc&per_page=100",
             true,
             false,
         ),

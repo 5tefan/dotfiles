@@ -93,7 +93,7 @@ impl Stack {
             "Current PR head, base, or identity changed since the session was pinned"
         );
         let values: Vec<Value> = client.get_pages(&format!(
-            "repos/{}/pulls?state=open&per_page=100",
+            "repos/{}/pulls?state=open&sort=created&direction=asc&per_page=100",
             client.repo
         ))?;
         let stack = Self::from_listing(client, current.number, &reviewer, values)?;
@@ -503,27 +503,47 @@ impl Stack {
         reviewer: &str,
         values: Vec<Value>,
     ) -> Result<Self> {
-        let mut entries = BTreeMap::new();
-        let mut deleted = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut entries: BTreeMap<u64, StackEntry> = BTreeMap::new();
+        let mut deleted: BTreeMap<u64, DeletedHead> = BTreeMap::new();
         for value in values {
             let parsed = parse_entry(client, reviewer, &value)?;
-            let number = match &parsed {
-                ListedEntry::Available(entry) => entry.pr.number,
-                ListedEntry::Deleted(head) => head.number,
-            };
-            ensure!(
-                seen.insert(number),
-                "Duplicate PR #{number} in paginated stack discovery; retry"
-            );
+            // Offset pagination can repeat a PR across a page boundary when an
+            // earlier PR is opened or reopened mid-listing. Deduplicate when
+            // both copies carry the same pins; reject conflicting copies.
             match parsed {
                 ListedEntry::Available(entry) => {
-                    entries.insert(number, *entry);
+                    let number = entry.pr.number;
+                    ensure!(
+                        !deleted.contains_key(&number),
+                        "Conflicting duplicate PR #{number} in paginated stack discovery; retry"
+                    );
+                    if let Some(existing) = entries.get(&number) {
+                        ensure!(
+                            existing.same_pins(&entry),
+                            "Conflicting duplicate PR #{number} in paginated stack discovery; retry"
+                        );
+                    } else {
+                        entries.insert(number, *entry);
+                    }
                 }
-                ListedEntry::Deleted(head) => deleted.push(head),
+                ListedEntry::Deleted(head) => {
+                    let number = head.number;
+                    ensure!(
+                        !entries.contains_key(&number),
+                        "Conflicting duplicate PR #{number} in paginated stack discovery; retry"
+                    );
+                    if let Some(existing) = deleted.get(&number) {
+                        ensure!(
+                            existing == &head,
+                            "Conflicting duplicate PR #{number} in paginated stack discovery; retry"
+                        );
+                    } else {
+                        deleted.insert(number, head);
+                    }
+                }
             }
         }
-        Self::from_entries(current, entries, deleted)
+        Self::from_entries(current, entries, deleted.into_values().collect())
     }
 
     fn from_entries(
@@ -716,6 +736,7 @@ fn write_log_style(text: &mut String, style: Style) {
     text.push('m');
 }
 
+#[derive(PartialEq, Eq)]
 struct DeletedHead {
     number: u64,
     head_ref: String,

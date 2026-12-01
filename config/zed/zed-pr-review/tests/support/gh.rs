@@ -445,7 +445,9 @@ impl Gh {
             api.flags == BTreeSet::from(["--paginate".into(), "--slurp".into()]),
             "Collection requests must use --paginate --slurp"
         );
-        if endpoint == format!("repos/{REPO}/pulls?state=open&per_page=100") {
+        if endpoint
+            == format!("repos/{REPO}/pulls?state=open&sort=created&direction=asc&per_page=100")
+        {
             if self.discovery_denied()? {
                 return Ok(3);
             }
