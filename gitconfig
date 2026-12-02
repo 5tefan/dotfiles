@@ -7,8 +7,8 @@
     process = git-lfs filter-process
     required = true
 [core]
-    # Prevent less from paging output if it would fit
-    pager = less -FRX
+    # Avoid invoking less (and flushing tty typeahead) when output fits on one screen
+    pager = ~/.local/bin/smart-pager
     excludesFile = ~/.gitignore
 [pull]
     # use `git pull --rebase` or `git pull --no-ff` to override:

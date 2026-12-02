@@ -1,0 +1,8 @@
+[package]
+name = "smart-pager"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Pager wrapper that skips less when output fits on one screen"
+
+[dependencies]

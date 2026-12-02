@@ -19,5 +19,4 @@ straightforward, and keep helpful connecting words.
 
 ## Version Control
 
-The version control system is `jj`. Remember to turn the pager off using
-`JJ_PAGER=cat jj` when calling `jj` commands like `jj log`, etc.
+The version control system is typically `jj`, otherwise `git`.

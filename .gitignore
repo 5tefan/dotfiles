@@ -26,3 +26,4 @@ vim/plugged/
 config/zed/prompts/
 
 agents/.backups/
+local/bin/smart-pager

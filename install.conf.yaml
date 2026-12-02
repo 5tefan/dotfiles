@@ -59,3 +59,5 @@
 - shell:
     - description: Build zed-pr-review
       command: PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" cargo build --locked --release --bin zed-pr-review --manifest-path ~/.config/zed/zed-pr-review/Cargo.toml
+    - description: Build smart-pager
+      command: PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH" cargo build --locked --release --bin smart-pager --manifest-path smart-pager/Cargo.toml && mkdir -p ~/.local/bin && ln -sfn "$(pwd)/smart-pager/target/release/smart-pager" ~/.local/bin/smart-pager

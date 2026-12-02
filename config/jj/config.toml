@@ -86,6 +86,7 @@ concat(
 
 [ui]
 default-command = "log"
+pager = ["sh", "-c", "exec ~/.local/bin/smart-pager"]
 diff-formatter = [
     "difft",
     "--width=$width",
