@@ -102,8 +102,8 @@ only the PR in front of them.
 ### 1. Scope
 
 - List the stack's revisions:
-  `jj log --ignore-working-copy -r '<first>::<last>' -T 'bookmarks ++ " " ++ description.first_line() ++ "\n"'`.
-- For each, read its diff (`jj diff --ignore-working-copy --stat -r <bm>`) to
+  `jj log -r '<first>::<last>' -T 'bookmarks ++ " " ++ description.first_line() ++ "\n"'`.
+- For each, read its diff (`jj diff --stat -r <bm>`) to
   decide whether it changes UI, and which screens and states show the change.
 - Write the plan down before capturing: per bookmark, the screens and states.
 
@@ -129,27 +129,29 @@ only the PR in front of them.
 Never capture a lower PR from the tip. Use a throwaway server per revision
 (`scratch/<name>/serve_rev.sh <bookmark>`):
 
-- Create a jj workspace in the scratchpad at the bookmark. Guard every `cd`.
-- Give the workspace its own `.venv` (`uv sync --frozen`) and install its own
-  `node_modules`. Never symlink them.
-- Copy the legacy `intern/frontend/dist` and `tiger_lily/frontend/dist`; login
-  still uses them. Copy, don't symlink: symlinks fail the sketchy-file system
-  check and get snapshotted into a commit.
+- Switch to the bookmark in the current workspace (`jj new <bookmark>` or
+  `jj edit <bookmark>`); do not create extra `jj` workspaces. Record the
+  starting revision so you can restore it at the end.
+- Re-sync `.venv` (`uv sync --frozen`) or `node_modules` only when a revision's
+  lockfile differs from the current environment. Never symlink `dist` or
+  `node_modules`: symlinks fail the sketchy-file check and can be snapshotted
+  into a commit.
 - Build intern with `NODE_ENV=production node_modules/.bin/webpack --config ./webpack.prod.js`.
 - Run `DJANGO_SETTINGS_MODULE=config.internal.settings manage.py runserver 127.0.0.1:8011 --noreload`
   under Doppler, and wait for `/_health` to return 200.
-- `--stop` kills the server, forgets the workspace and deletes it. Always stop
-  it at the end.
-- Memory is tight: a build takes 35 minutes with the dev stack up and about 35
-  seconds without it. Stop `systemctl --user stop compa-honcho.service` first,
-  tell Stefan, and start it again when done.
+- `--stop` kills the server. Always stop it at the end.
+- In a Lima VM where memory is tight, a build takes much longer with the dev
+  stack running: stop `systemctl --user stop compa-honcho.service` first, tell
+  Stefan, and start it again when done. On macOS, only stop a local dev server
+  if memory or ports conflict.
 - Loop over the bookmarks in a background script (`run_all.sh`): serve, capture,
   stop, with one log line per revision. Read the log when it finishes.
 
 ### 4. Capture
 
 - Use Playwright from `e2e/` (copy the script in as `_x.mjs`, run it, delete
-  it), with `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-arm64`.
+  it). In a Linux arm64 VM, set `PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-arm64`
+  (omit it on macOS).
 - Login is two steps: fill the email, submit, fill the password, click "Log In",
   then wait until the URL isn't `/login`.
 - Viewport 1440×900. Never full-page. Scroll the relevant element into view
@@ -230,11 +232,12 @@ Can see list of approvers
 
 ### 8. Clean up
 
-- Stop the revision server, forget its workspace, and abandon any stray commits
-  it left (empty commits, or snapshotted `dist`/`node_modules` symlinks).
+- Stop the revision server, return the workspace to its starting revision, and
+  abandon any stray empty commits created while switching revisions.
 - Remove temporary `e2e/_*.mjs` files.
-- Restart `compa-honcho.service` and confirm 8000 and 8001 answer.
+- If you stopped `compa-honcho.service` (or a local dev server), restart it and
+  confirm 8000 and 8001 answer.
 - Leave the seed, capture and serve scripts in `scratch/<name>/` so the run can
   be repeated.
 - Tell Stefan what was captured, where (CATALOG.md), what's broken, and any
-  local database changes his Mac needs (e.g. re-applying an edited migration).
+  local database changes needed (e.g. re-applying an edited migration).

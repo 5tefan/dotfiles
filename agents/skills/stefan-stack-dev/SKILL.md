@@ -68,8 +68,7 @@ must make sense, pass CI and introduce things in their final form.
 - Prefer explicit structure over clever indirection. No enum flags that pick
   behaviour when each caller can pass the function it means. No lambdas that
   exist only so tests can patch something.
-- Delete what's unused, such as the cloudflared tunnel script and middleware
-  after cloudflared went away.
+- Delete dead code and unused files.
 - Models: no `on_delete=PROTECT`; use `SET_NULL` with `null=True`, or `CASCADE`
   where it fits. Add a `CheckConstraint` for enum fields. Explicit `db_table`.
 - Code style: one kwarg per line in calls with several arguments. No nested
@@ -92,54 +91,51 @@ must make sense, pass CI and introduce things in their final form.
 - pylint ignores unused parameters named `_*` and `info`, so call a test
   mutation's unused input `_input`.
 - Run the Django runner, never pytest:
-  `doppler run --project compa --config dev_stefan -- env -u GDAL_LIBRARY_PATH -u GEOS_LIBRARY_PATH [DJANGO_SETTINGS_MODULE=config.internal.settings] .venv/bin/python manage.py test <labels> --noinput --parallel 4`.
+  `doppler run --project compa --config dev_stefan -- [DJANGO_SETTINGS_MODULE=config.internal.settings] .venv/bin/python manage.py test <labels> --noinput --parallel 4`.
   Use intern settings for `intern.*` labels. Use `--noinput` without `--keepdb`
   when a migration in the stack was edited in place.
 - Run mypy as CI does: `mypy tiger_lily/ intern/`. A single-file run can crash
   inside mypy on `tiger_lily.viewer_context`; that isn't a real failure.
-- Check disk space before heavy runs. When a full run is OOM-killed or can't
-  run (e.g. full mypy with the dev server up), run a scoped version and say
-  which one ran.
+- In memory- or disk-constrained environments (such as VMs), check disk space
+  before heavy runs. When a full run is OOM-killed or cannot run (e.g. full
+  mypy with the dev server up), run a scoped version and say which one ran.
 
 ## jj workflow
 
-- Don't edit in the user's working copy; the user edits it concurrently. Make a
-  temp workspace in the scratchpad, `jj new <rev>` inside it, edit, then
-  `jj squash --into <rev>` and `jj workspace forget`.
-  - Guard every step: `cd "$W" || exit 1; [ "$(pwd)" = "$W" ] || exit 1`. An
-    unguarded failed `cd` runs the next command in the user's working copy.
-  - Give the workspace its own `.venv` (`uv sync --frozen`) when main's lockfile
-    differs from the shared env. Install `node_modules` in the workspace for
-    codegen when main bumped frontend deps. Symlinked `dist`/`node_modules` get
-    snapshotted as files or trip the sketchy-file check, so don't symlink them.
-- Read with `--ignore-working-copy`. The working copy is often stale, and
-  `update-stale` can fail with EPERM on the shared folder. Retry it, then
-  abandon the stray `lsplpvov`-style copies the failures leave.
-- After any stack edit, snapshot every revision's diff first (md5 of the `+`/`-`
-  lines per bookmark), then compare afterwards. Only the revisions you meant to
-  change may differ. Also check `conflicts()` and `divergent()` across the
-  stack.
+- Work in the current workspace; do not create extra `jj` workspaces. To edit an
+  earlier revision, use `jj edit <rev>` (or `jj new <rev>`, edit, then
+  `jj squash --into <rev>`), and return to your starting revision when done.
+- Use normal `jj` commands by default. Only pass `--ignore-working-copy` for
+  read-only inspection when you must avoid snapshotting or when the working copy
+  is stale.
+- Record the operation id before any stack edit, rebase, or risky cleanup, and
+  end your report with `jj op restore <id>` so the change can be undone.
+- Before a rebase or multi-revision rewrite, snapshot every revision's diff
+  first (md5 of the `+`/`-` lines per bookmark), then compare afterwards. Only
+  the revisions you meant to change may differ. For single-revision edits, check
+  the edited revision. In all cases, check `conflicts()` and `divergent()`
+  across the stack.
 - Then run the affected tests and the typecheck at each revision you changed,
   not only at the tip.
-- `.jj/repo` is shared between the Mac and the VMs over virtiofs, and jj's lock
-  doesn't hold across machines. Overlapping fetches cause "reconcile divergent
-  operations", which can rewrite main into conflicted mutable copies.
-  - Fix: `jj bookmark set main -r main@origin --allow-backwards`, then abandon
-    the copies from that reconcile window after confirming nothing named points
-    at them.
-  - Then `jj git export`.
-- `agent/cloud-agent-e2b-host-checks-f1f1@origin` returns with every fetch and
-  makes the stack divergent.
-  - Fix: `git update-ref -d refs/remotes/origin/agent/...`, then
-    `jj bookmark forget --include-remotes <name>`, then abandon the old chain
-    after checking it holds nothing named.
-- Record the operation id before risky cleanup, so `jj op restore` can undo it.
-  Record it before every stack edit or rebase too, and end the report with
-  `jj op restore <id>`.
 - When the same change lands in several revisions, script it: one transform
   whose replacements must each match exactly once, run on each revision. Don't
   hand-edit each copy. Regenerate generated files with a loop over the
   revisions the same way.
+
+### Troubleshooting (VM / shared-repo issues)
+
+- If `jj workspace update-stale` fails with `EPERM` on a shared folder, retry
+  it, then abandon any stray `lsplpvov`-style empty copies the failures leave.
+- If a Mac and a VM share `.jj/repo` over virtiofs, overlapping fetches can
+  trigger "reconcile divergent operations" and rewrite `main` into conflicted
+  mutable copies.
+  - Fix: `jj bookmark set main -r main@origin --allow-backwards`, then abandon
+    the copies from that reconcile window after confirming nothing named points
+    at them, then run `jj git export`.
+- If a stale remote branch returns on every fetch and makes a stack divergent:
+  `git update-ref -d refs/remotes/origin/<name>`, then
+  `jj bookmark forget --include-remotes <name>`, then abandon the old chain
+  after checking it holds nothing named.
 
 ## Rebasing on main
 
