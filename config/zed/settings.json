@@ -7,279 +7,11 @@
 // custom settings, run the `open default settings` command
 // from the command palette or from `Zed` application menu.
 {
-  "context_servers": {
-    "agent-browser": {
-      "env": {
-        "AGENT_BROWSER_EXECUTABLE_PATH": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      },
-      "enabled": true,
-      "remote": false,
-      "command": "agent-browser",
-      "args": ["mcp"],
-      "timeout": 300,
-    },
-  },
-  "context_server_timeout": 300,
-  "terminal": {
-    "dock": "bottom",
-  },
-  "project_panel": {
-    "dock": "right",
-  },
-  "outline_panel": {
-    "dock": "right",
-  },
-  "collaboration_panel": {
-    "dock": "left",
-  },
-  "git_panel": {
-    "dock": "right",
-  },
-  "agent_servers": {
-    "claude-acp": {
-      "type": "registry",
-    },
-  },
-  "agent": {
-    "default_model": {
-      "provider": "copilot_chat",
-      "model": "gemini-4-neon",
-      "enable_thinking": true,
-      "effort": "high",
-    },
-    "sandbox_permissions": {
-      "allow_unsandboxed": true,
-    },
-    "dock": "left",
-    "tool_permissions": {
-      "tools": {
-        "create_directory": {
-          "default": "allow"
-        },
-        "copy_path": {
-          "default": "allow",
-        },
-        "fetch": {
-          "always_allow": [
-            {
-              "pattern": "^https?://github\\.com",
-            },
-            {
-              "pattern": "^https?://docs\\.github\\.com",
-            },
-            {
-              "pattern": "^https?://raw\\.githubusercontent\\.com",
-            },
-            {
-              "pattern": "^https?://lima-vm\\.io",
-            },
-            {
-              "pattern": "^https?://packages\\.ubuntu\\.com",
-            },
-            {
-              "pattern": "^https?://zed\\.dev",
-            },
-            {
-              "pattern": "^https?://api\\.github\\.com",
-            },
-          ],
-        },
-        "mcp:agent-browser:agent_browser_click": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_snapshot": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_get_title": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_tab_switch": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_close": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_tab_new": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_tab_list": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_get_url": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_read": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_open": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_eval": {
-          "default": "allow",
-        },
-        "mcp:agent-browser:agent_browser_wait_ms": {
-          "default": "allow",
-        },
-        "write_file": {
-          "default": "allow",
-        },
-        "move_path": {
-          "default": "allow",
-        },
-        "terminal": {
-          "always_deny": [
-            { "pattern": "^(sed|awk|cat|find|git)\\b" },
-            { "pattern": "/tmp" },
-          ],
-          "always_allow": [
-            {
-              "pattern": "^source\\s+\\.venv/bin/activate\\b",
-            },
-            {
-              "pattern": "^\\./manage\\.py\\b",
-            },
-            {
-              "pattern": "^bin/(format|ci)\\b",
-            },
-            {
-              "pattern": "^doppler run -- bunx langfuse-cli\\b",
-            },
-            {
-              "pattern": "^(/usr/bin/)?python3\\b",
-            },
-            {
-              "pattern": "^(JJ_PAGER=cat\\s+)?jj\\s+(?:(?:--no-pager|--ignore-working-copy)\\s+)*(?:new|status|log|desc|describe|diff|edit|squash|split|resolve|file|op log|bookmark|absorb)\\b",
-            },
-            {
-              "pattern": "^jj\\s+--version$",
-            },
-            {
-              "pattern": "^(bin/)?shamecube\\b",
-            },
-            {
-              "pattern": "^(?:/Users/stefan/\\.cargo/bin/)?jj-pr-status\\b",
-            },
-            {
-              "pattern": "^(cargo|rustfmt)\\s",
-            },
-            {
-              "pattern": "^tree\\-sitter\\b.*(\\s|$)",
-            },
-            {
-              "pattern": "^cd (intern|tiger_lily)/frontend\\b",
-            },
-            {
-              "pattern": "^(yarn|npx) (tsc|lint)\\b",
-            },
-            {
-              "pattern": "^ls intern/frontend/src/__generated__",
-            },
-            {
-              "pattern": "^(ruff|mypy)\\b",
-            },
-            {
-              "pattern": "^(ls|rg|grep|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp)\\b",
-            },
-            {
-              "pattern": "^(sleep|command|date)\\b",
-            },
-            {
-              "pattern": "^yarn\\s+test(\\s|$)",
-            },
-            {
-              "pattern": "^set\\b",
-            },
-            {
-              "pattern": "^gh\\s+(pr|repo|run|api)(\\s|$)",
-            },
-            {
-              "pattern": "^swift\\b",
-            },
-            {
-              "pattern": "^xcode-select\\b",
-            },
-            {
-              "pattern": "^copilot\\b",
-            },
-          ],
-        },
-      },
-    },
-    "profiles": {
-      "write": {
-        "name": "Write",
-        "tools": {
-          "copy_path": true,
-          "create_directory": true,
-          "create_thread": true,
-          "delete_path": true,
-          "diagnostics": true,
-          "apply_code_action": true,
-          "edit_file": true,
-          "write_file": true,
-          "fetch": true,
-          "find_path": true,
-          "find_references": true,
-          "get_code_actions": true,
-          "go_to_definition": true,
-          "list_agents_and_models": true,
-          "list_directory": true,
-          "move_path": true,
-          "rename_symbol": true,
-          "read_file": true,
-          "grep": true,
-          "skill": true,
-          "spawn_agent": true,
-          "terminal": true,
-          "update_plan": true,
-          "update_title": true,
-          "search_web": true,
-        },
-      },
-    },
-    "favorite_models": [
-      {
-        "provider": "copilot_chat",
-        "model": "claude-opus-4.7",
-        "enable_thinking": true,
-        "effort": "medium",
-      },
-      {
-        "provider": "copilot_chat",
-        "model": "gpt-5.5",
-        "enable_thinking": true,
-        "effort": "medium",
-      },
-      {
-        "provider": "ollama",
-        "model": "qwen3.6:27b-mtp-bf16",
-        "enable_thinking": true,
-      },
-    ],
-    "enable_feedback": false,
-    "default_profile": "write",
-    "notify_when_agent_waiting": "primary_screen",
-    "play_sound_when_agent_done": "always",
-  },
-  "autosave": "on_focus_change",
-  "base_keymap": "JetBrains",
+  // Appearance & UI
+  "theme": "One Dark",
+  "ui_font_size": 14,
   "buffer_font_size": 12,
   "colorize_brackets": true,
-  "cli_default_open_behavior": "new_window",
-  "close_on_file_delete": true,
-  "edit_predictions": {
-    "provider": "copilot",
-    "disabled_globs": [".env*"],
-  },
-  "excerpt_context_lines": 10,
-  "expand_excerpt_lines": 15,
-  "format_on_save": "on",
-  "git": {
-    "git_gutter": "tracked_files",
-    "inline_blame": {
-      "enabled": true,
-    },
-  },
   "indent_guides": {
     "enabled": true,
     "coloring": "indent_aware",
@@ -287,6 +19,58 @@
   "inlay_hints": {
     "enabled": true,
   },
+  "minimap": {
+    "show": "always",
+    "current_line_highlight": "all",
+  },
+  "unnecessary_code_fade": 0.5,
+
+  // Panels & Layout
+  "project_panel": {
+    "dock": "right",
+  },
+  "outline_panel": {
+    "dock": "right",
+  },
+  "git_panel": {
+    "dock": "right",
+  },
+  "collaboration_panel": {
+    "dock": "left",
+  },
+  "terminal": {
+    "dock": "bottom",
+  },
+
+  // Editor & Keymap
+  "base_keymap": "JetBrains",
+  "vim_mode": true,
+  "vim": {
+    "use_system_clipboard": "never",
+  },
+  "autosave": "on_focus_change",
+  "format_on_save": "on",
+  "close_on_file_delete": true,
+  "cli_default_open_behavior": "new_window",
+  "excerpt_context_lines": 10,
+  "expand_excerpt_lines": 15,
+
+  // Git
+  "git": {
+    "git_gutter": "tracked_files",
+    "inline_blame": {
+      "enabled": true,
+    },
+  },
+
+  // Edit Predictions
+  "show_edit_predictions": false,
+  "edit_predictions": {
+    "provider": "copilot",
+    "disabled_globs": [".env*"],
+  },
+
+  // Languages & LSP
   "languages": {
     "HTML": {
       "show_edit_predictions": true,
@@ -309,21 +93,6 @@
             "command": "isort",
             "arguments": ["-d", "-"],
           },
-        },
-      ],
-    },
-  },
-  "language_models": {
-    "llama.cpp": {
-      "api_url": "http://localhost:10800",
-      "auto_discover": false,
-      "available_models": [
-        {
-          "name": "unsloth/Qwen3.8-27B-GGUF:BF16",
-          "display_name": "Qwen3.8-27B",
-          "max_tokens": 150016,
-          "supports_tools": true,
-          "supports_images": true,
         },
       ],
     },
@@ -354,16 +123,215 @@
       "enable_lsp_tasks": true,
     },
   },
-  "minimap": {
-    "show": "always",
-    "current_line_highlight": "all",
+
+  // AI, Models & MCP
+  "language_models": {
+    "llama.cpp": {
+      "api_url": "http://localhost:10800",
+      "auto_discover": false,
+      "available_models": [
+        {
+          "name": "unsloth/Qwen3.8-27B-GGUF:BF16",
+          "display_name": "Qwen3.8-27B",
+          "max_tokens": 150016,
+          "supports_tools": true,
+          "supports_images": true,
+        },
+      ],
+    },
   },
-  "show_edit_predictions": false,
-  "theme": "One Dark",
-  "ui_font_size": 14,
-  "unnecessary_code_fade": 0.5,
-  "vim": {
-    "use_system_clipboard": "never",
+  "agent_servers": {
+    "claude-acp": {
+      "type": "registry",
+    },
   },
-  "vim_mode": true,
+  "context_server_timeout": 300,
+  "context_servers": {
+    "agent-browser": {
+      "env": {
+        "AGENT_BROWSER_EXECUTABLE_PATH": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      },
+      "enabled": true,
+      "remote": false,
+      "command": "agent-browser",
+      "args": ["mcp"],
+    },
+  },
+  "agent": {
+    "dock": "left",
+    "default_profile": "write",
+    "default_model": {
+      "provider": "copilot_chat",
+      "model": "gemini-4-neon",
+      "enable_thinking": true,
+      "effort": "high",
+    },
+    "favorite_models": [
+      {
+        "provider": "copilot_chat",
+        "model": "claude-opus-4.7",
+        "enable_thinking": true,
+        "effort": "medium",
+      },
+      {
+        "provider": "copilot_chat",
+        "model": "gpt-5.5",
+        "enable_thinking": true,
+        "effort": "medium",
+      },
+      {
+        "provider": "ollama",
+        "model": "qwen3.6:27b-mtp-bf16",
+        "enable_thinking": true,
+      },
+    ],
+    "sandbox_permissions": {
+      "allow_unsandboxed": true,
+    },
+    "enable_feedback": false,
+    "notify_when_agent_waiting": "primary_screen",
+    "play_sound_when_agent_done": "always",
+    "tool_permissions": {
+      "tools": {
+        // Built-in file tools
+        "copy_path": {
+          "default": "allow",
+        },
+        "create_directory": {
+          "default": "allow",
+        },
+        "delete_path": {
+          "default": "allow",
+        },
+        "move_path": {
+          "default": "allow",
+        },
+        "write_file": {
+          "default": "allow",
+        },
+
+        // Network & shell tools
+        "fetch": {
+          "always_allow": [
+            {
+              "pattern": "^https?://((api|docs)\\.)?github\\.com(/|$)",
+            },
+            {
+              "pattern": "^https?://raw\\.githubusercontent\\.com(/|$)",
+            },
+            {
+              "pattern": "^https?://(zed\\.dev|lima-vm\\.io|packages\\.ubuntu\\.com)(/|$)",
+            },
+          ],
+        },
+        "terminal": {
+          "always_deny": [{ "pattern": "/tmp" }],
+          "always_allow": [
+            // Shell & Unix utilities
+            {
+              "pattern": "^(ls|cat|rg|grep|fd|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp|sleep|command|date)\\b",
+            },
+            {
+              "pattern": "^(sed|awk|find)\\b",
+            },
+            {
+              "pattern": "^set\\s+-[a-zA-Z]+\\b",
+            },
+
+            // Version control & GitHub
+            {
+              "pattern": "^(JJ_PAGER=cat\\s+)?jj\\s+(?:--version$|(?:(?:--no-pager|--ignore-working-copy)\\s+)*(?:new|status|log|desc|describe|diff|edit|squash|split|resolve|file|op log|bookmark|absorb)\\b)",
+            },
+            {
+              "pattern": "^(?:/Users/stefan/\\.cargo/bin/)?jj-pr-status\\b",
+            },
+            {
+              "pattern": "^gh\\s+(pr|repo|run|api)(\\s|$)",
+            },
+            {
+              "pattern": "^~/.config/zed/zed-pr-review/target/release/zed-pr-review\\b",
+            },
+
+            // Language toolchains
+            {
+              "pattern": "^(/usr/bin/)?python3\\b",
+            },
+            {
+              "pattern": "^(ruff|mypy)\\b",
+            },
+            {
+              "pattern": "^(cargo|rustfmt)\\s",
+            },
+            {
+              "pattern": "^(?:yarn\\s+(?:tsc|lint|test)|npx\\s+(?:tsc|lint))(\\s|$)",
+            },
+            {
+              "pattern": "^(swift|xcode-select)\\b",
+            },
+            {
+              "pattern": "^tree-sitter\\b",
+            },
+            {
+              "pattern": "^copilot\\b",
+            },
+
+            // Project-specific commands
+            {
+              "pattern": "^source\\s+\\.venv/bin/activate\\b",
+            },
+            {
+              "pattern": "^\\./manage\\.py\\b",
+            },
+            {
+              "pattern": "^bin/(format|ci)\\b",
+            },
+            {
+              "pattern": "^(bin/)?shamecube\\b",
+            },
+            {
+              "pattern": "^doppler run -- bunx langfuse-cli\\b",
+            },
+          ],
+        },
+
+        // Browser MCP tools
+        "mcp:agent-browser:agent_browser_click": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_close": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_eval": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_get_title": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_get_url": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_open": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_read": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_snapshot": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_tab_list": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_tab_new": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_tab_switch": {
+          "default": "allow",
+        },
+        "mcp:agent-browser:agent_browser_wait_ms": {
+          "default": "allow",
+        },
+      },
+    },
+  },
 }
