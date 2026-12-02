@@ -541,10 +541,10 @@ fn full_stack_open_navigate_comment_submit_badges_and_close() -> Result<()> {
         "expected [1 pending] in:\n{rendered}"
     );
 
-    // 6. Approve PR #101 via `finish` (choice 3 -> e for summary editor), verify it stays on the stack!
+    // 6. Approve PR #101 via `finish` (choice 3 -> 1 for Approve with comment), verify it stays on the stack!
     let finish1 = fx.run_cli(
         &["--editor", fx.editor.to_str().unwrap(), "finish"],
-        "3\ne\n",
+        "3\n1\n",
         &[],
     )?;
     assert!(
@@ -1075,7 +1075,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
         "comment 1 failed: {}",
         String::from_utf8_lossy(&c1.stderr)
     );
-    let req = fx.run_cli(&["--editor", "false", "finish"], "4\n\n", &[])?;
+    let req = fx.run_cli(&["--editor", "false", "finish"], "4\n2\n", &[])?;
     assert!(
         req.status.success(),
         "request changes failed:\nstdout: {}\nstderr: {}",
@@ -1113,7 +1113,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
     // 2. Aborting a follow-up review with a blank message keeps the prior CHANGES_REQUESTED receipt.
     let aborted = fx.run_cli(
         &["--editor", fx.editor.to_str().unwrap(), "finish"],
-        "3\ne\n",
+        "3\n1\n",
         &[("TEST_EDITOR_BODY", "")],
     )?;
     assert!(aborted.status.success());
@@ -1130,7 +1130,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
 
     // 3. Follow-up quick approval on the same revision succeeds cleanly with no summary and 0 inline comments,
     // without invoking the editor.
-    let approve_same = fx.run_cli(&["--editor", "false", "finish"], "3\n\n", &[])?;
+    let approve_same = fx.run_cli(&["--editor", "false", "finish"], "3\n2\n", &[])?;
     assert!(
         approve_same.status.success(),
         "follow-up approve failed:\nstdout: {}\nstderr: {}",
@@ -1282,7 +1282,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
     // 7. Approving the updated PR #101 via `finish` succeeds immediately without needing discard!
     let approve_new = fx.run_cli(
         &["--editor", fx.editor.to_str().unwrap(), "finish"],
-        "3\ne\n",
+        "3\n1\n",
         &[("TEST_EDITOR_BODY", "Thanks for the fix, LGTM")],
     )?;
     assert!(

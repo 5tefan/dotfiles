@@ -92,9 +92,9 @@ Comments are stored locally under `scratch/zed-pr-review/<draft_key>/draft.json`
 Press **Ctrl-Shift-X** while on a review revision to open the review menu:
 
 1. **Abandon draft** — archives and clears the local draft for the current PR; stays on the stack.
-2. **Comment** — when inline comments are staged, prompts to submit immediately without an overall summary (`Enter`/`y`), open the summary editor (`e`), or cancel (`Esc`/`q`); with 0 inline comments, opens the summary editor directly. Submits a `COMMENT` review and stays on the stack.
-3. **Approve** — prompts to approve immediately without a summary (`Enter`/`y`), open the summary editor (`e`), or cancel (`Esc`/`q`); stays on the stack.
-4. **Request changes** — same as Comment with `REQUEST_CHANGES`; stays on the stack.
+2. **Comment** — when inline comments are staged, opens a 2-option follow-up menu (`1` Comment with summary, `2` Comment without summary); with 0 inline comments, opens the summary editor directly. Submits a `COMMENT` review and stays on the stack.
+3. **Approve** — opens a 2-option follow-up menu (`1` Approve with comment, `2` Approve without comment); stays on the stack.
+4. **Request changes** — when inline comments are staged, opens a 2-option follow-up menu (`1` Request changes with comment, `2` Request changes without comment); with 0 inline comments, opens the summary editor directly. Submits a `REQUEST_CHANGES` review and stays on the stack.
 5. **Close review stack** — returns `@` to your saved `previous_commit`, forgets all `review/pr-*` bookmarks, abandons all review revisions, and removes `reviews/*.json`. Drafts and submission receipts are preserved.
 
 You can also close the review stack from anywhere in the workspace with `zed-pr-review close`.
