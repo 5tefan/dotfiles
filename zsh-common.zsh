@@ -1,4 +1,4 @@
-command -v starship >/dev/null && eval "$(starship init zsh)"
+command -v starship >/dev/null && eval "$(starship init zsh)" && unset RPROMPT
 
 alias ..="cd .."
 alias ...="cd ../.."

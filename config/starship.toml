@@ -11,12 +11,9 @@
 # p10k: POWERLEVEL9K_PROMPT_ADD_NEWLINE=false
 add_newline = false
 
-# p10k left: dir, vcs, prompt_char
-format = '$directory$vcs$character'
-
-# p10k right: status, command_execution_time, background_jobs, direnv,
-# tool versions, kubecontext, terraform, clouds, context
-right_format = '$status$cmd_duration$jobs$direnv$python$conda$nodejs$golang$rust$dotnet$dart$ruby$lua$java$perl$erlang$elixir$php$haskell$julia$scala$nix_shell$kubernetes$terraform$gcloud$username$hostname'
+# Single-line prompt (consolidated from left + right so zsh only invokes
+# starship once per prompt, without RPROMPT).
+format = '$directory$vcs$status$cmd_duration$jobs$direnv$python$conda$nodejs$golang$rust$dotnet$dart$ruby$lua$java$perl$erlang$elixir$php$haskell$julia$scala$nix_shell$kubernetes$terraform$gcloud$username$hostname$character'
 
 continuation_prompt = "[.](bright-black) "
 
@@ -47,7 +44,7 @@ jj_modules = '${custom.jj}'
 [custom.jj]
 when = true
 shell = ['sh']
-use_stdin = true
+use_stdin = false
 format = '[$output](76) '
 command = '''
 jj --ignore-working-copy --no-pager --color never log \
