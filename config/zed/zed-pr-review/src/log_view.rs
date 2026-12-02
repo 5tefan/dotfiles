@@ -34,7 +34,7 @@ use crate::feedback::{self, ThreadBadgeRequest};
 use crate::log_data::{self, Revision, RevisionSpan, Snapshot};
 use crate::model::PrLink;
 
-const REFRESH: Duration = Duration::from_secs(1);
+const REFRESH: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PrLinkSpan {
