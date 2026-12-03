@@ -1471,6 +1471,12 @@ fn tracking_checkout(client: &Client, fixture: &Path, scenario: &str) -> Result<
                     &["new", &common, "-m", "Keep this descendant unchanged"],
                 )?;
             }
+            "track-remote-rewind" => {
+                jj(
+                    directory,
+                    &["new", &pr.base_sha, "-m", "Keep this descendant unchanged"],
+                )?;
+            }
             "track-tracked-divergent" => {
                 jj(
                     directory,
@@ -1748,7 +1754,6 @@ fn tracking_checkout(client: &Client, fixture: &Path, scenario: &str) -> Result<
             Some("differs from the pinned head")
         }
         "track-deleted" => Some("deleted locally"),
-        "track-remote-rewind" => Some("not a fast-forward"),
         "track-pending-git" | "track-pending-remote" | "track-pending-delete" => {
             Some("pending Git changes")
         }

@@ -858,7 +858,7 @@ impl Client {
     /// Fetch the pinned PR/base into private refs, including forks without a source remote.
     /// If exactly one configured remote identifies the source repository, also fetch only
     /// its source branch, verify the pinned head, and track it. Refuse ambiguous remotes,
-    /// conflicting local bookmarks, pending Git ref changes, and non-fast-forward updates.
+    /// conflicting local bookmarks, and pending Git ref changes.
     ///
     /// Use hardened HTTPS fetch/import rather than `jj git fetch`: configured transports,
     /// refspecs, URL rewrites, and automatic tracking must not widen this operation.
@@ -1213,16 +1213,6 @@ impl Client {
             "Local source bookmark {} differs from the pinned head; resolve it manually",
             pr.head_ref
         );
-        if let Some(old) = old.filter(|old| *old != pr.head_sha) {
-            let ancestor = self
-                .git_command()
-                .args(["merge-base", "--is-ancestor", old, &pr.head_sha])
-                .output()?;
-            ensure!(
-                ancestor.status.success(),
-                "Source branch update is not a fast-forward; resolve tracking manually"
-            );
-        }
         Ok(old.map(str::to_owned))
     }
 

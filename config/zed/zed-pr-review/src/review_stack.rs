@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::github::Client;
-use crate::model::{ChangedFile, PullRequest};
+use crate::model::{ChangedFile, Comment, PullRequest};
+use crate::selection::validate_comment;
 use crate::stack::Stack;
 use crate::store::{Draft, Store, draft_key};
 
@@ -112,6 +113,7 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
         if let Some(existing) = existing
             && can_reuse(&client.root, &existing, pr, &parent_commit_id)?
         {
+            reconcile_draft_on_refresh(client, state, pr, &existing.files)?;
             built.insert(pr.number, existing);
             continue;
         } else if let Some(existing) = load_entry(state, pr.number).ok().flatten() {
@@ -139,7 +141,7 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
             files,
         };
         write_json_atomic(&entry_path(state, pr.number), &entry)?;
-        reconcile_draft_on_refresh(state, pr)?;
+        reconcile_draft_on_refresh(client, state, pr, &entry.files)?;
         built.insert(pr.number, entry);
     }
 
@@ -284,13 +286,39 @@ pub fn status_map(state: &Path) -> HashMap<String, ReviewStatus> {
     map
 }
 
-fn reconcile_draft_on_refresh(state: &Path, pr: &PullRequest) -> Result<()> {
+fn same_branch_identity(a: &PullRequest, b: &PullRequest) -> bool {
+    a.host == b.host
+        && a.repo == b.repo
+        && a.number == b.number
+        && a.reviewer == b.reviewer
+        && a.head_repo == b.head_repo
+        && a.head_ref == b.head_ref
+}
+
+fn reconcile_draft_on_refresh(
+    client: &Client,
+    state: &Path,
+    pr: &PullRequest,
+    files: &[ChangedFile],
+) -> Result<()> {
+    reconcile_draft_on_refresh_with(state, pr, files, |sha, path| client.blob(sha, path))
+}
+
+fn reconcile_draft_on_refresh_with<F>(
+    state: &Path,
+    pr: &PullRequest,
+    files: &[ChangedFile],
+    read_blob: F,
+) -> Result<()>
+where
+    F: Fn(&str, &str) -> Result<Vec<u8>>,
+{
     let draft_file = state.join(draft_key(pr)).join("draft.json");
     if !draft_file.is_file() {
         return Ok(());
     }
     let store = Store::open(state, pr)?;
-    let Some(draft) = store.load()? else {
+    let Some(mut draft) = store.load()? else {
         return Ok(());
     };
     if draft.attempt.is_some() {
@@ -312,6 +340,63 @@ fn reconcile_draft_on_refresh(state: &Path, pr: &PullRequest) -> Result<()> {
         );
     } else if draft.comments.is_empty() && draft.retry_history.is_empty() {
         store.clear()?;
+    } else if draft.retry_history.is_empty() && same_branch_identity(&draft.pr, pr) {
+        let mut blobs: HashMap<String, Option<Vec<u8>>> = HashMap::new();
+        let mut valid: Vec<Comment> = Vec::with_capacity(draft.comments.len());
+        let mut invalid: Vec<Comment> = Vec::new();
+        for comment in &draft.comments {
+            let blob = blobs
+                .entry(comment.path.clone())
+                .or_insert_with(|| read_blob(&pr.head_sha, &comment.path).ok());
+            let still_valid = blob
+                .as_deref()
+                .is_some_and(|bytes| validate_comment(comment, bytes, files).is_ok());
+            if still_valid {
+                valid.push(comment.clone());
+            } else {
+                invalid.push(comment.clone());
+            }
+        }
+        if invalid.is_empty() {
+            draft.pr = pr.clone();
+            store.save(&draft)?;
+            let count = valid.len();
+            println!(
+                "PR #{} updated; kept {} unsubmitted local comment{} (content unchanged).",
+                pr.number,
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        } else if !valid.is_empty() {
+            let archive_path = store.archive(&draft)?;
+            draft.pr = pr.clone();
+            draft.comments = valid;
+            store.save(&draft)?;
+            let kept = draft.comments.len();
+            let dropped = invalid.len();
+            let dropped_locs: Vec<String> = invalid
+                .iter()
+                .map(|c| format!("{}:{}", c.path, c.line))
+                .collect();
+            println!(
+                "Warning: PR #{} updated; kept {} unsubmitted comment{} on unchanged lines, archived {} invalidated comment{} ({}) to {}.",
+                pr.number,
+                kept,
+                if kept == 1 { "" } else { "s" },
+                dropped,
+                if dropped == 1 { "" } else { "s" },
+                dropped_locs.join(", "),
+                archive_path.display()
+            );
+        } else {
+            let count = draft.comments.len();
+            println!(
+                "Warning: PR #{} updated on GitHub; {} unsubmitted local comment{} from the previous revision were kept.",
+                pr.number,
+                count,
+                if count == 1 { "" } else { "s" }
+            );
+        }
     } else {
         let count = draft.comments.len();
         println!(
@@ -1029,5 +1114,183 @@ mod tests {
         let ordered = order_entries(entries);
         let numbers: Vec<u64> = ordered.iter().map(|e| e.pr.number).collect();
         assert_eq!(numbers, vec![200, 150]);
+    }
+
+    fn changed_file(filename: &str, patch: &str) -> ChangedFile {
+        ChangedFile {
+            filename: filename.into(),
+            status: "modified".into(),
+            previous_filename: None,
+            patch: Some(patch.into()),
+        }
+    }
+
+    fn sample_comment(path: &str, line: u32, selected_text: &str, body: &str) -> Comment {
+        Comment {
+            path: path.into(),
+            start_line: line,
+            line,
+            column: 1,
+            selected_text: selected_text.into(),
+            body: body.into(),
+            agent: false,
+        }
+    }
+
+    fn count_archives(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("archive-") && name.ends_with(".json"))
+            })
+            .count()
+    }
+
+    #[test]
+    fn reconcile_keeps_all_unsubmitted_comments_when_content_is_unchanged() -> Result<()> {
+        let temp = TempDir::new()?;
+        let state = temp.path();
+        let old_pr = pr(300, &"a".repeat(40), &"0".repeat(40));
+        let new_pr = pr(300, &"b".repeat(40), &"1".repeat(40));
+
+        let store = Store::open(state, &old_pr)?;
+        let mut draft = Draft::new(old_pr);
+        draft
+            .comments
+            .push(sample_comment("a.rs", 2, "let x = 1;", "rename x"));
+        store.save(&draft)?;
+        drop(store);
+
+        let files = vec![changed_file(
+            "a.rs",
+            "@@ -1,2 +1,2 @@\n fn main() {\n-let x = 0;\n+let x = 1;",
+        )];
+        reconcile_draft_on_refresh_with(state, &new_pr, &files, |_, path| match path {
+            "a.rs" => Ok(b"fn main() {\nlet x = 1;\n".to_vec()),
+            _ => bail!("missing blob"),
+        })?;
+
+        let store = Store::open(state, &new_pr)?;
+        let updated = store.load()?.expect("draft should remain");
+        assert!(updated.pr.same_revision(&new_pr));
+        assert_eq!(updated.comments.len(), 1);
+        assert_eq!(updated.comments[0].body, "rename x");
+        assert_eq!(count_archives(&store.directory), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_keeps_unchanged_comments_and_archives_invalidated_ones() -> Result<()> {
+        let temp = TempDir::new()?;
+        let state = temp.path();
+        let old_pr = pr(301, &"a".repeat(40), &"0".repeat(40));
+        let new_pr = pr(301, &"b".repeat(40), &"0".repeat(40));
+
+        let store = Store::open(state, &old_pr)?;
+        let mut draft = Draft::new(old_pr.clone());
+        draft
+            .comments
+            .push(sample_comment("a.rs", 2, "let x = 1;", "keep me"));
+        draft
+            .comments
+            .push(sample_comment("b.rs", 2, "let y = 1;", "stale me"));
+        store.save(&draft)?;
+        drop(store);
+
+        let files = vec![
+            changed_file(
+                "a.rs",
+                "@@ -1,2 +1,2 @@\n fn main() {\n-let x = 0;\n+let x = 1;",
+            ),
+            changed_file(
+                "b.rs",
+                "@@ -1,2 +1,2 @@\n fn helper() {\n-let y = 0;\n+let y = 2;",
+            ),
+        ];
+        reconcile_draft_on_refresh_with(state, &new_pr, &files, |_, path| match path {
+            "a.rs" => Ok(b"fn main() {\nlet x = 1;\n".to_vec()),
+            "b.rs" => Ok(b"fn helper() {\nlet y = 2;\n".to_vec()),
+            _ => bail!("missing blob"),
+        })?;
+
+        let store = Store::open(state, &new_pr)?;
+        let updated = store.load()?.expect("draft should remain");
+        assert!(updated.pr.same_revision(&new_pr));
+        assert_eq!(updated.comments.len(), 1);
+        assert_eq!(updated.comments[0].body, "keep me");
+        assert_eq!(count_archives(&store.directory), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_keeps_old_draft_as_stale_when_all_comments_changed() -> Result<()> {
+        let temp = TempDir::new()?;
+        let state = temp.path();
+        let old_pr = pr(302, &"a".repeat(40), &"0".repeat(40));
+        let new_pr = pr(302, &"b".repeat(40), &"0".repeat(40));
+
+        let store = Store::open(state, &old_pr)?;
+        let mut draft = Draft::new(old_pr.clone());
+        draft
+            .comments
+            .push(sample_comment("a.rs", 2, "let x = 1;", "changed"));
+        store.save(&draft)?;
+        drop(store);
+
+        let files = vec![changed_file(
+            "a.rs",
+            "@@ -1,2 +1,2 @@\n fn main() {\n-let x = 0;\n+let x = 99;",
+        )];
+        reconcile_draft_on_refresh_with(state, &new_pr, &files, |_, path| match path {
+            "a.rs" => Ok(b"fn main() {\nlet x = 99;\n".to_vec()),
+            _ => bail!("missing blob"),
+        })?;
+
+        let store = Store::open(state, &new_pr)?;
+        let kept = store.load()?.expect("old draft should remain");
+        assert!(kept.pr.same_revision(&old_pr));
+        assert_eq!(kept.comments.len(), 1);
+        assert_eq!(count_archives(&store.directory), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_does_not_carry_over_draft_with_retry_history() -> Result<()> {
+        let temp = TempDir::new()?;
+        let state = temp.path();
+        let old_pr = pr(303, &"a".repeat(40), &"0".repeat(40));
+        let new_pr = pr(303, &"b".repeat(40), &"0".repeat(40));
+
+        let store = Store::open(state, &old_pr)?;
+        let mut draft = Draft::new(old_pr.clone());
+        draft
+            .comments
+            .push(sample_comment("a.rs", 2, "let x = 1;", "retry"));
+        draft.retry_history.push(crate::store::Attempt {
+            payload: serde_json::json!({}),
+            previous_review_ids: vec![],
+        });
+        store.save(&draft)?;
+        drop(store);
+
+        let files = vec![changed_file(
+            "a.rs",
+            "@@ -1,2 +1,2 @@\n fn main() {\n-let x = 0;\n+let x = 1;",
+        )];
+        reconcile_draft_on_refresh_with(state, &new_pr, &files, |_, path| match path {
+            "a.rs" => Ok(b"fn main() {\nlet x = 1;\n".to_vec()),
+            _ => bail!("missing blob"),
+        })?;
+
+        let store = Store::open(state, &new_pr)?;
+        let kept = store.load()?.expect("old draft should remain");
+        assert!(kept.pr.same_revision(&old_pr));
+        assert_eq!(kept.comments.len(), 1);
+        assert_eq!(kept.retry_history.len(), 1);
+        Ok(())
     }
 }
