@@ -16,8 +16,14 @@ must make sense, pass CI and introduce things in their final form.
 
 ## Hard rules
 
-- **Never renumber bookmarks.** Insert between existing ones as `N.5`, `N.6`, ….
-  A new revision on top takes the next number. Say which bookmarks you created.
+- **Break work into small, single-purpose revisions.** Each change should do one
+  thing and be easy to review and understand. Use `jj desc -m "..." && jj new`
+  between revisions as you build the stack—don't lump a whole feature into one
+  working copy.
+- **Never renumber pushed bookmarks.** Once a stack has been pushed, insert
+  between existing bookmarks as `N.5`, `N.6`, …, and give a new revision on top
+  the next number. Say which bookmarks you created. Before pushing, focus on
+  clean revisions—you only need to preserve bookmarks once they've been pushed.
 - **Report every deleted bookmark**, including ones jj deletes for you when a
   revision is abandoned, and whether the branch still exists on GitHub.
 - **No merge migrations.** On rebase, compare main's new migrations with the
@@ -26,8 +32,9 @@ must make sense, pass CI and introduce things in their final form.
 - **No new code comments.** Don't add comments, and take out any you added
   earlier in the session. Leave existing ones alone. Generated headers are fine.
   The `.py` comment-ratio CI check (4% of added lines) enforces this.
-- **Commit and push only when asked.** Never push, delete remote branches or
-  run `jj git push --deleted` on your own.
+- **Never push.** Always create and describe local jj revisions as you work
+  (`jj desc -m "..." && jj new`), but never push, delete remote branches, or
+  run `jj git push --deleted`. The human handles pushing manually.
 - **"Don't make changes" means discuss only.** Orient, answer and propose.
   Wait for an explicit go.
 - **Secrets:** never write to prod Secrets Manager from local dev. Sandboxes
@@ -61,10 +68,12 @@ must make sense, pass CI and introduce things in their final form.
 - One thing per revision. Split refactors from behaviour changes, and test-only
   prep from the code change it enables. Insert an `N.5` before a refactor if
   tests must change first.
-- Introduce things in their final state. Don't add a UI or model and redesign it
-  a few revisions later; fold the final design into the introducing revision.
-- When a later fix belongs to an earlier revision, put it in that revision
-  (`jj squash --into`). Don't add a fix-up on top.
+- Introduce things in their final state. Don't introduce a UI, model, or API
+  only to change or redesign it a few revisions later—introduce it correctly
+  from the start.
+- Go up and down the stack as you build it. It is okay—and encouraged—to revisit
+  earlier revisions (`jj edit <rev>`, `jj squash --into <rev>`, `jj split`) to
+  make adjustments as you learn things later, rather than piling fix-ups on top.
 - Prefer explicit structure over clever indirection. No enum flags that pick
   behaviour when each caller can pass the function it means. No lambdas that
   exist only so tests can patch something.
