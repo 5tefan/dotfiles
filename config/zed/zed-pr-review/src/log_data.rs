@@ -64,6 +64,12 @@ const CHANGE_ALIAS: &str = "format_short_change_id_with_change_offset(commit)";
 const ORIGINAL_ALIAS: &str = "__zed_pr_log_original_change_id(commit)";
 const ROOT_ALIAS: &str = "format_root_commit(root)";
 const ROOT_ID_ALIAS: &str = "__zed_pr_log_root_change_id(root)";
+const HIDDEN_ALIASES: &[&str] = &[
+    "format_short_signature(signature)",
+    "format_short_signature_oneline(signature)",
+    "format_timestamp(timestamp)",
+    "format_short_commit_id(id)",
+];
 const METADATA: &str = r#"json({
     "change_id" => commit.change_id(),
     "commit_id" => commit.commit_id(),
@@ -72,7 +78,8 @@ const METADATA: &str = r#"json({
     "divergent" => commit.divergent(),
 })"#;
 
-/// Preserve jj's graph, template, offsets and labels; only insert private OSC 8 tags.
+/// Preserve jj's graph, template, offsets and labels; insert private OSC 8 tags
+/// and hide author email, timestamp, and short Git commit hash in the viewer.
 /// Custom log templates must use jj's change-ID formatting aliases to expose links.
 /// Templates that print IDs directly cannot be mapped reliably from display text.
 pub fn load(root: &Path) -> Result<Snapshot> {
@@ -84,6 +91,9 @@ pub fn load(root: &Path) -> Result<Snapshot> {
     let instrumented_root = root_format.replace(root_id, "__zed_pr_log_root_change_id(root)");
     let mut command = jj(root, true);
     command.args(["--config", &alias_config(ORIGINAL_ALIAS, &original)?]);
+    for alias in HIDDEN_ALIASES {
+        command.args(["--config", &alias_config(alias, r#""""#)?]);
+    }
     command.args([
         "--config",
         &alias_config(
@@ -952,6 +962,7 @@ mod tests {
         let parent = current(root)?;
         command(root, &["new", "-m", "current"])?;
         let original_current = current(root)?;
+        command(root, &["bookmark", "create", "demo-bm", "-r", "@"])?;
         let original_alias = template_alias(root, CHANGE_ALIAS)?;
         let snapshot = load(root)?;
         assert!(
@@ -960,9 +971,21 @@ mod tests {
                 .iter()
                 .any(|s| s.revision.immutable && s.revision.commit_id == "0".repeat(40))
         );
+        let rendered = text(&snapshot).join("\n");
+        assert!(rendered.contains("demo-bm"));
+        assert!(rendered.contains("parent 界"));
+        assert!(!rendered.contains("log@example.invalid"));
+        assert!(!rendered.contains(&parent.commit_id[..8]));
+        assert!(!rendered.contains(&original_current.commit_id[..8]));
+        assert!(!rendered.contains("00000000"));
+        assert!(!rendered.contains(':'));
+        let mut expected_cmd = jj(root, true);
+        for alias in HIDDEN_ALIASES {
+            expected_cmd.args(["--config", &alias_config(alias, r#""""#)?]);
+        }
         let normal = run(
-            jj(root, true).args(["--color=always", "l"]),
-            "read unmodified jj l",
+            expected_cmd.args(["--color=always", "l"]),
+            "read compact jj l",
         )?;
         assert_eq!(snapshot.lines, parse(&normal.stdout).lines);
         assert_eq!(template_alias(root, CHANGE_ALIAS)?, original_alias);
@@ -974,8 +997,12 @@ mod tests {
         let custom = format!("label(\"error\", ({original_alias}))");
         command(root, &["config", "set", "--repo", &alias_key, &custom])?;
         let custom_snapshot = load(root)?;
+        let mut expected_custom_cmd = jj(root, true);
+        for alias in HIDDEN_ALIASES {
+            expected_custom_cmd.args(["--config", &alias_config(alias, r#""""#)?]);
+        }
         let normal = run(
-            jj(root, true).args(["l", "--color=always"]),
+            expected_custom_cmd.args(["l", "--color=always"]),
             "read custom jj l",
         )?;
         assert_eq!(custom_snapshot.lines, parse(&normal.stdout).lines);
