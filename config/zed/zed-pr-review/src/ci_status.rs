@@ -19,10 +19,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-use crate::github::{self, Client};
+use crate::github::{self, Client, PollBackoff};
 use crate::model::PrLink;
 
-const POLL_INTERVAL: Duration = Duration::from_secs(25);
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_COMMITS_PER_QUERY: usize = 25;
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_BYTES: usize = 16 * 1024;
@@ -129,6 +129,7 @@ struct WorkerState {
     synced_workspaces: HashMap<String, SyncFingerprint>,
     last_sent: CiSnapshot,
     last_poll: Option<Instant>,
+    backoff: PollBackoff,
 }
 
 impl WorkerState {
@@ -142,6 +143,7 @@ impl WorkerState {
             synced_workspaces: HashMap::new(),
             last_sent: CiSnapshot::default(),
             last_poll: None,
+            backoff: PollBackoff::new(POLL_INTERVAL),
         }
     }
 }
@@ -149,9 +151,10 @@ impl WorkerState {
 fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sender<CiSnapshot>) {
     let mut state = WorkerState::new();
     loop {
+        let interval = state.backoff.interval();
         let timeout = match state.last_poll {
-            None => POLL_INTERVAL,
-            Some(last) => POLL_INTERVAL.saturating_sub(last.elapsed()),
+            None => interval,
+            Some(last) => interval.saturating_sub(last.elapsed()),
         };
         let mut commits_updated = false;
         match jobs.recv_timeout(timeout) {
@@ -190,9 +193,9 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
 
         let due = state
             .last_poll
-            .is_none_or(|last| last.elapsed() >= POLL_INTERVAL);
+            .is_none_or(|last| last.elapsed() >= state.backoff.interval());
         let pushed_changed = pushed_visible != state.last_polled_pushed;
-        if !due && !pushed_changed {
+        if !due && !(pushed_changed && !state.backoff.is_backed_off()) {
             continue;
         }
 
@@ -205,7 +208,15 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
         }
 
         if state.client.is_none() {
-            state.client = github::with_background_deadlines(|| Client::for_ci(root)).ok();
+            match github::with_background_deadlines(|| Client::for_ci(root)) {
+                Ok(client) => state.client = Some(client),
+                Err(err) => {
+                    state
+                        .backoff
+                        .record_failure(github::is_rate_limit_error(&err));
+                    continue;
+                }
+            }
         }
         let Some(client) = state.client.clone() else {
             continue;
@@ -215,21 +226,29 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
         let fetched = github::with_background_deadlines(|| {
             fetch_commits_ci(&client, &shas, &mut state.pr_cache)
         });
-        if let Ok(states) = fetched {
-            for ci_state in states {
-                if let Some(pr) = ci_state.pr_number {
+        match fetched {
+            Ok((states, remaining)) => {
+                state.backoff.record_success(remaining);
+                for ci_state in states {
+                    if let Some(pr) = ci_state.pr_number {
+                        state
+                            .pr_cache
+                            .insert((client.repo.clone(), ci_state.commit_sha.clone()), pr);
+                    }
                     state
-                        .pr_cache
-                        .insert((client.repo.clone(), ci_state.commit_sha.clone()), pr);
+                        .badge_cache
+                        .insert((client.repo.clone(), ci_state.commit_sha.clone()), ci_state);
                 }
+                if !send_visible_badges(&mut state, &pushed_visible, &results) {
+                    break;
+                }
+                sync_all_workspaces(root, &client, &remote_shas, &mut state);
+            }
+            Err(err) => {
                 state
-                    .badge_cache
-                    .insert((client.repo.clone(), ci_state.commit_sha.clone()), ci_state);
+                    .backoff
+                    .record_failure(github::is_rate_limit_error(&err));
             }
-            if !send_visible_badges(&mut state, &pushed_visible, &results) {
-                break;
-            }
-            sync_all_workspaces(root, &client, &remote_shas, &mut state);
         }
     }
 }
@@ -341,13 +360,21 @@ fn fetch_commits_ci(
     client: &Client,
     shas: &[String],
     pr_cache: &mut HashMap<(String, String), u64>,
-) -> Result<Vec<CommitCiState>> {
+) -> Result<(Vec<CommitCiState>, Option<u64>)> {
     let (owner, name) = split_owner_repo(&client.repo)?;
     let mut all_states = Vec::new();
+    let mut min_remaining: Option<u64> = None;
 
     for chunk in shas.chunks(MAX_COMMITS_PER_QUERY) {
         let query = build_rollup_query(chunk, &client.repo, pr_cache);
         let response = client.graphql(&query, &json!({ "owner": owner, "name": name }))?;
+        let (rate_limited, remaining) = github::graphql_rate_limit_status(&response);
+        if rate_limited {
+            bail!("GitHub GraphQL API rate limit exceeded");
+        }
+        if let Some(rem) = remaining {
+            min_remaining = Some(min_remaining.map_or(rem, |prev| prev.min(rem)));
+        }
         let mut states = parse_rollup_response(&response, chunk)?;
 
         // For any failing commit where we just discovered a PR number and didn't
@@ -377,7 +404,7 @@ fn fetch_commits_ci(
         all_states.extend(states);
     }
 
-    Ok(all_states)
+    Ok((all_states, min_remaining))
 }
 
 fn build_rollup_query(
@@ -386,7 +413,7 @@ fn build_rollup_query(
     pr_cache: &HashMap<(String, String), u64>,
 ) -> String {
     let mut query = String::from(
-        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) {",
+        "query($owner: String!, $name: String!) { rateLimit { remaining } repository(owner: $owner, name: $name) {",
     );
     for (idx, sha) in shas.iter().enumerate() {
         let is_req_field = pr_cache

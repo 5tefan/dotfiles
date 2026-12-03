@@ -4,7 +4,7 @@
     "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review stack --watch",
     "cwd": "$ZED_WORKTREE_ROOT",
     "hide": "never",
-    "allow_concurrent_runs": true,
+    "allow_concurrent_runs": false,
     "use_new_terminal": false,
     "save": "none",
     "shell": {
