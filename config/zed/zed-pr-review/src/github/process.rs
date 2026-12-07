@@ -1,7 +1,7 @@
 //! Subprocess builders, background deadline enforcement, and safe I/O runners.
 
 use super::parse::validate_sha;
-use super::rate_limit::{RATE_LIMIT_ERROR_MARKER, stderr_indicates_rate_limit};
+use super::rate_limit::{CommandErrorKind, RATE_LIMIT_ERROR_MARKER, classify_stderr};
 use anyhow::{Context, Result, bail, ensure};
 use std::cell::Cell;
 use std::fs;
@@ -9,6 +9,8 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+const FOREGROUND_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
 thread_local! {
     static BACKGROUND_COMMAND_TIMEOUT: Cell<Option<Duration>> = const { Cell::new(None) };
@@ -159,23 +161,43 @@ pub(super) fn background_timeout_for(command: &Command) -> Option<Duration> {
     network.then_some(timeout)
 }
 
+fn command_timeout_for(command: &Command) -> Duration {
+    background_timeout_for(command).unwrap_or(FOREGROUND_COMMAND_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn run_kill(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    match Command::new("kill")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Command::new("/bin/kill")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+        other => other,
+    }
+}
+
 fn stop_background_child(child: &mut Child) {
     #[cfg(unix)]
     {
         // The child is the leader of a fresh process group. Kill its transport and
         // credential helpers too; killing only Git/gh can leave those running.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let pgid = format!("-{}", child.id());
+        let _ = run_kill(&["-KILL", "--", &pgid]);
     }
     // Also cover platforms without process groups and failures of the group kill.
     let _ = child.kill();
     let _ = child.wait();
 }
 
+#[cfg(test)]
 fn run_background(command: &mut Command, operation: &str, timeout: Duration) -> Result<Vec<u8>> {
     run_background_with_stdin(command, None, operation, timeout)
 }
@@ -186,10 +208,20 @@ fn run_background_with_stdin(
     operation: &str,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    Ok(run_timed_output(command, stdin, operation, timeout, false)?.unwrap_or_default())
+}
+
+fn run_timed_output(
+    command: &mut Command,
+    stdin: Option<fs::File>,
+    operation: &str,
+    timeout: Duration,
+    allow_exit_1: bool,
+) -> Result<Option<Vec<u8>>> {
     // Anonymous files avoid pipe-buffer deadlocks and waiting for EOF from helpers
     // that inherited stdout/stderr. Never include their contents in command errors.
-    let mut stdout = tempfile::tempfile().context("Cannot capture background command output")?;
-    let mut stderr = tempfile::tempfile().context("Cannot capture background command errors")?;
+    let mut stdout = tempfile::tempfile().context("Cannot capture command output")?;
+    let mut stderr = tempfile::tempfile().context("Cannot capture command errors")?;
     command
         .stdin(match stdin {
             Some(file) => Stdio::from(file),
@@ -198,12 +230,12 @@ fn run_background_with_stdin(
         .stdout(
             stdout
                 .try_clone()
-                .context("Cannot capture background command output")?,
+                .context("Cannot capture command output")?,
         )
         .stderr(
             stderr
                 .try_clone()
-                .context("Cannot capture background command errors")?,
+                .context("Cannot capture command errors")?,
         );
     #[cfg(unix)]
     {
@@ -227,11 +259,14 @@ fn run_background_with_stdin(
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             stop_background_child(&mut child);
-            bail!("Cannot {operation}: background command timed out after {timeout:?}");
+            bail!("Cannot {operation}: command timed out after {timeout:?}");
         }
         std::thread::sleep(interval.min(remaining));
         interval = (interval * 2).min(Duration::from_millis(100));
     };
+    if allow_exit_1 && status.code() == Some(1) {
+        return Ok(None);
+    }
     // Check status before reading potentially large output from a failed command.
     let mut stderr_sample = Vec::new();
     if !status.success() && stderr.rewind().is_ok() {
@@ -245,42 +280,24 @@ fn run_background_with_stdin(
         },
         operation,
     )?;
-    stdout
-        .rewind()
-        .context("Cannot read background command output")?;
+    stdout.rewind().context("Cannot read command output")?;
     let mut bytes = Vec::new();
     stdout
         .read_to_end(&mut bytes)
-        .context("Cannot read background command output")?;
-    Ok(bytes)
+        .context("Cannot read command output")?;
+    Ok(Some(bytes))
 }
 
 pub(super) fn run(command: &mut Command, operation: &str) -> Result<Vec<u8>> {
-    if let Some(timeout) = background_timeout_for(command) {
-        return run_background(command, operation, timeout);
-    }
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("Cannot {operation}; is the required executable installed?"))?;
-    successful_output(output, operation)
+    let timeout = command_timeout_for(command);
+    run_background_with_stdin(command, None, operation, timeout)
 }
 
 /// Run a local command where exit code 1 means "no match / not found" (for example,
 /// `git config` when no matching keys exist).
 pub(super) fn run_allow_exit_1(command: &mut Command, operation: &str) -> Result<Option<Vec<u8>>> {
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("Cannot {operation}; is the required executable installed?"))?;
-    if output.status.code() == Some(1) {
-        return Ok(None);
-    }
-    successful_output(output, operation).map(Some)
+    let timeout = command_timeout_for(command);
+    run_timed_output(command, None, operation, timeout, true)
 }
 
 pub(super) fn run_with_input(
@@ -293,28 +310,34 @@ pub(super) fn run_with_input(
         .write_all(input)
         .context("Cannot buffer command input")?;
     stdin.rewind().context("Cannot rewind command input")?;
-    if let Some(timeout) = background_timeout_for(command) {
-        return run_background_with_stdin(command, Some(stdin), operation, timeout);
-    }
-    let output = command
-        .stdin(Stdio::from(stdin))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("Cannot {operation}; is the required executable installed?"))?;
-    successful_output(output, operation)
+    let timeout = command_timeout_for(command);
+    run_background_with_stdin(command, Some(stdin), operation, timeout)
 }
 
 pub(super) fn successful_output(output: Output, operation: &str) -> Result<Vec<u8>> {
     // gh stderr/debug output can contain authentication data; do not attach it to errors.
     if !output.status.success() {
-        if stderr_indicates_rate_limit(&output.stderr) {
-            bail!(
+        match classify_stderr(&output.stderr) {
+            CommandErrorKind::RateLimited => bail!(
                 "Cannot {operation}: {RATE_LIMIT_ERROR_MARKER} (exit status {})",
                 output.status
-            );
+            ),
+            CommandErrorKind::Auth => bail!(
+                "Cannot {operation}: authentication failed; run `gh auth status` (exit status {})",
+                output.status
+            ),
+            CommandErrorKind::ClientError(code) => bail!(
+                "Cannot {operation}: HTTP {code} client error (exit status {})",
+                output.status
+            ),
+            CommandErrorKind::NetworkOrServer => bail!(
+                "Cannot {operation}: network or server error (exit status {})",
+                output.status
+            ),
+            CommandErrorKind::Other => {
+                bail!("Cannot {operation} (exit status {})", output.status)
+            }
         }
-        bail!("Cannot {operation} (exit status {})", output.status);
     }
     Ok(output.stdout)
 }
@@ -427,12 +450,7 @@ mod tests {
         assert!(!error.contains("PRIVATE_TEST_VALUE"), "{error}");
         let pid = fs::read_to_string(pid_file)?.parse::<u32>()?;
         assert!(
-            !Command::new("/bin/kill")
-                .args(["-0", "--", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?
-                .success(),
+            !run_kill(&["-0", "--", &pid.to_string()])?.success(),
             "the direct child must be reaped"
         );
         // A kill of only the leader would let the helper finish and write this file.

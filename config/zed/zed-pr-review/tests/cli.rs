@@ -1216,7 +1216,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
         "--no-edit",
         "feat/pr-101",
     ]))?;
-    fs::write(author_work.join("three.txt"), "delta updated\nepsilon\n")?;
+    fs::write(author_work.join("three.txt"), "updated delta\nepsilon\n")?;
     run_ok(Command::new(&git_bin).current_dir(&author_work).args([
         "commit",
         "-am",
@@ -1247,7 +1247,7 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
     ctrl["pulls_by_number"]["102"]["head"]["sha"] = json!(new_pr2_head);
     ctrl["pulls_by_number"]["102"]["base"]["sha"] = json!(new_pr1_head);
     ctrl["files_by_number"]["101"][0]["patch"] = json!("@@ -0,0 +1,2 @@\n+alpha fixed\n+beta");
-    ctrl["files_by_number"]["102"][0]["patch"] = json!("@@ -0,0 +1,2 @@\n+delta updated\n+epsilon");
+    ctrl["files_by_number"]["102"][0]["patch"] = json!("@@ -0,0 +1,2 @@\n+updated delta\n+epsilon");
     fs::write(&fx.control, serde_json::to_vec_pretty(&ctrl)?)?;
 
     // 6. Re-run `open --pr 101` (ctrl-shift-g).

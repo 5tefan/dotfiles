@@ -7,12 +7,15 @@ mod process;
 mod rate_limit;
 mod transport;
 
-pub use parse::parse_pr_number;
-pub(crate) use parse::{reviewer_payload, validate_requested_reviewer};
-pub use process::{checkout_sha, with_background_deadlines, workspace_git_dir, workspace_root};
-pub(crate) use rate_limit::{PollBackoff, graphql_rate_limit_status, is_rate_limit_error};
 #[allow(unused_imports)]
 pub(crate) use graphql::{ReviewThreadsPage, parse_review_thread_node, parse_review_threads_page};
+pub use parse::parse_pr_number;
+pub(crate) use parse::{
+    reviewer_payload, validate_bookmark, validate_login, validate_pr_url, validate_repo,
+    validate_requested_reviewer, validate_sha,
+};
+pub use process::{checkout_sha, with_background_deadlines, workspace_git_dir, workspace_root};
+pub(crate) use rate_limit::{PollBackoff, graphql_rate_limit_status, is_rate_limit_error};
 
 use crate::model::{ChangedFile, PullRequest};
 use anyhow::{Context, Result, bail, ensure};
@@ -20,11 +23,9 @@ use parse::{
     ListedPr, Target, check_file_count, decode_pages, explicit_target, has_pending_review,
     map_branch_pr, map_pr, map_repo_view, parse_pr_spec, parse_repo_spec,
     percent_encode_query_value, required_string, select_discovery_bookmark, select_pr,
-    validate_bookmark, validate_host, validate_login, validate_path, validate_repo, validate_sha,
+    validate_host, validate_path,
 };
-use process::{
-    clear_git_context, command_path, gh_command, jj_command, run, run_with_input, text,
-};
+use process::{clear_git_context, command_path, gh_command, jj_command, run, run_with_input, text};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -62,9 +63,11 @@ impl ReadyState {
                 .as_ref()
                 .map(|teams| teams.iter().any(|slug| slug.eq_ignore_ascii_case(team)))
         } else {
-            self.requested_reviewers
-                .as_ref()
-                .map(|users| users.iter().any(|login| login.eq_ignore_ascii_case(reviewer)))
+            self.requested_reviewers.as_ref().map(|users| {
+                users
+                    .iter()
+                    .any(|login| login.eq_ignore_ascii_case(reviewer))
+            })
         }
     }
 }

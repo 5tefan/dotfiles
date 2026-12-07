@@ -43,7 +43,7 @@ pub(super) fn validate_host(host: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_repo(repo: &str) -> Result<()> {
+pub(crate) fn validate_repo(repo: &str) -> Result<()> {
     let parts: Vec<_> = repo.split('/').collect();
     ensure!(parts.len() == 2, "Repository must be owner/repo");
     let owner = parts[0];
@@ -102,7 +102,7 @@ pub(crate) fn validate_requested_reviewer(reviewer: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_login(login: &str) -> Result<()> {
+pub(crate) fn validate_login(login: &str) -> Result<()> {
     let name = login.strip_suffix("[bot]").unwrap_or(login);
     ensure!(
         !name.is_empty()
@@ -113,7 +113,7 @@ pub(super) fn validate_login(login: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_sha(sha: &str) -> Result<()> {
+pub(crate) fn validate_sha(sha: &str) -> Result<()> {
     ensure!(
         matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit()),
         "Expected a full hexadecimal Git object ID (40 or 64 characters)"
@@ -134,7 +134,7 @@ pub(super) fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_bookmark(name: &str) -> Result<()> {
+pub(crate) fn validate_bookmark(name: &str) -> Result<()> {
     ensure!(
         !name.is_empty()
             && name != "@"
@@ -143,8 +143,8 @@ pub(super) fn validate_bookmark(name: &str) -> Result<()> {
             && !name.contains("..")
             && !name.contains("@{")
             && !name
-                .bytes()
-                .any(|c| c <= b' ' || c == 127 || b"~^:?*[\\".contains(&c))
+                .chars()
+                .any(|c| c.is_control() || c == ' ' || "~^:?*[\\".contains(c))
             && !name
                 .split('/')
                 .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock")),
@@ -391,18 +391,30 @@ pub(super) fn required_string<'a>(value: &'a Value, key: &str) -> Result<&'a str
         .with_context(|| format!("GitHub response is missing string field {key}"))
 }
 
-fn check_pr_url(url: &str, target: &Target, number: u64) -> Result<()> {
-    let spec = parse_pr_spec(url)?;
-    let actual = spec
-        .target
-        .context("GitHub PR response did not include an HTTPS URL")?;
+pub(crate) fn validate_pr_url(url: &str, host: &str, repo: &str, number: u64) -> Result<()> {
+    let parts: Vec<_> = url
+        .strip_prefix("https://")
+        .context("PR URL must use HTTPS")?
+        .trim_end_matches('/')
+        .split('/')
+        .collect();
     ensure!(
-        spec.number == number
-            && actual.host.eq_ignore_ascii_case(&target.host)
-            && actual.repo.eq_ignore_ascii_case(&target.repo),
-        "GitHub response does not match the requested PR identity"
+        number > 0
+            && parts.len() == 5
+            && parts[0].eq_ignore_ascii_case(host)
+            && format!("{}/{}", parts[1], parts[2]).eq_ignore_ascii_case(repo)
+            && parts[3] == "pull"
+            && parts[4] == number.to_string(),
+        "PR URL does not match its host, repository, and number"
     );
+    validate_host(parts[0])?;
+    validate_repo(&format!("{}/{}", parts[1], parts[2]))?;
     Ok(())
+}
+
+fn check_pr_url(url: &str, target: &Target, number: u64) -> Result<()> {
+    validate_pr_url(url, &target.host, &target.repo, number)
+        .context("GitHub response does not match the requested PR identity")
 }
 
 pub(super) fn percent_encode_query_value(value: &str) -> String {

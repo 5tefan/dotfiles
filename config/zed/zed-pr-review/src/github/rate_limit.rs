@@ -86,11 +86,77 @@ pub(crate) fn graphql_rate_limit_status(response: &Value) -> (bool, Option<u64>)
     (rate_limited, remaining)
 }
 
-pub(super) fn stderr_indicates_rate_limit(stderr: &[u8]) -> bool {
+/// High-level, non-secret classification of a failed `gh`/`git` command's stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandErrorKind {
+    RateLimited,
+    Auth,
+    ClientError(u16),
+    NetworkOrServer,
+    Other,
+}
+
+fn contains_http_5xx(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = b"http 5";
+    bytes.windows(needle.len() + 2).any(|window| {
+        window.starts_with(needle)
+            && window[needle.len()].is_ascii_digit()
+            && window[needle.len() + 1].is_ascii_digit()
+    })
+}
+
+pub(crate) fn classify_stderr(stderr: &[u8]) -> CommandErrorKind {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    text.contains("rate limit")
+    if text.contains("rate limit")
+        || text.contains("rate_limited")
         || text.contains("http 429")
         || (text.contains("http 403") && text.contains("limit"))
+    {
+        return CommandErrorKind::RateLimited;
+    }
+    if text.contains("http 401")
+        || text.contains("bad credentials")
+        || text.contains("authentication failed")
+        || text.contains("not logged into")
+        || text.contains("gh auth login")
+        || text.contains("requires authentication")
+        || text.contains("could not read username")
+    {
+        return CommandErrorKind::Auth;
+    }
+    if text.contains("http 404") {
+        return CommandErrorKind::ClientError(404);
+    }
+    if text.contains("http 422") {
+        return CommandErrorKind::ClientError(422);
+    }
+    if text.contains("http 403") {
+        return CommandErrorKind::ClientError(403);
+    }
+    if text.contains("http 400") {
+        return CommandErrorKind::ClientError(400);
+    }
+    if contains_http_5xx(&text)
+        || text.contains("connection refused")
+        || text.contains("connection reset")
+        || text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("could not resolve host")
+        || text.contains("no such host")
+        || text.contains("network is unreachable")
+        || text.contains("temporary failure in name resolution")
+        || text.contains("tls handshake")
+        || text.contains("unexpected eof")
+    {
+        return CommandErrorKind::NetworkOrServer;
+    }
+    CommandErrorKind::Other
+}
+
+#[cfg(test)]
+pub(super) fn stderr_indicates_rate_limit(stderr: &[u8]) -> bool {
+    classify_stderr(stderr) == CommandErrorKind::RateLimited
 }
 
 #[cfg(test)]
@@ -137,5 +203,45 @@ mod tests {
         }));
         assert!(rl);
         assert_eq!(rem, Some(420));
+    }
+
+    #[test]
+    fn classify_stderr_distinguishes_error_categories() {
+        assert_eq!(
+            classify_stderr(b"gh: API rate limit exceeded for user ID 123 (HTTP 403)"),
+            CommandErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_stderr(b"HTTP 429: too many requests"),
+            CommandErrorKind::RateLimited
+        );
+        assert_eq!(
+            classify_stderr(b"gh: Bad credentials (HTTP 401)"),
+            CommandErrorKind::Auth
+        );
+        assert_eq!(
+            classify_stderr(b"To get started with GitHub CLI, please run:  gh auth login"),
+            CommandErrorKind::Auth
+        );
+        assert_eq!(
+            classify_stderr(b"gh: Not Found (HTTP 404)"),
+            CommandErrorKind::ClientError(404)
+        );
+        assert_eq!(
+            classify_stderr(b"gh: Validation Failed (HTTP 422)"),
+            CommandErrorKind::ClientError(422)
+        );
+        assert_eq!(
+            classify_stderr(b"gh: Bad Gateway (HTTP 502)"),
+            CommandErrorKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_stderr(b"fatal: unable to access: Could not resolve host: github.com"),
+            CommandErrorKind::NetworkOrServer
+        );
+        assert_eq!(
+            classify_stderr(b"some unrelated failure"),
+            CommandErrorKind::Other
+        );
     }
 }

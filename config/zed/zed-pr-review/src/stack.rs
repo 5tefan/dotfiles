@@ -6,7 +6,9 @@
 //! displayed edge, not the whole candidate set: additions (including new children)
 //! are discovered on the next full refresh, after at most that cache window.
 
-use crate::github::Client;
+use crate::github::{
+    Client, validate_bookmark, validate_login, validate_pr_url, validate_repo, validate_sha,
+};
 use crate::model::PullRequest;
 use anyhow::{Context, Result, ensure};
 use ratatui::style::{Color, Modifier, Style};
@@ -262,19 +264,19 @@ impl Stack {
                     && entry.state == "open",
                 "Invalid cached PR identity or state"
             );
-            validate_repo(&entry.pr.repo)?;
-            validate_repo(&entry.pr.head_repo)?;
-            validate_repo(&entry.base_repo)?;
+            validate_repo(&entry.pr.repo).context("Invalid PR repository identity")?;
+            validate_repo(&entry.pr.head_repo).context("Invalid PR repository identity")?;
+            validate_repo(&entry.base_repo).context("Invalid PR repository identity")?;
             ensure!(
                 entry.base_repo.eq_ignore_ascii_case(&entry.pr.repo),
                 "Invalid cached base repository"
             );
-            validate_ref(&entry.pr.head_ref)?;
-            validate_ref(&entry.base_ref)?;
+            validate_bookmark(&entry.pr.head_ref).context("Invalid PR branch ref")?;
+            validate_bookmark(&entry.base_ref).context("Invalid PR branch ref")?;
             validate_sha(&entry.pr.head_sha)?;
             validate_sha(&entry.pr.base_sha)?;
-            validate_author(&entry.pr.author)?;
-            validate_url(
+            validate_login(&entry.pr.author).context("Invalid PR author login")?;
+            validate_pr_url(
                 &entry.pr.url,
                 &entry.pr.host,
                 &entry.pr.repo,
@@ -806,17 +808,17 @@ fn parse_entry(client: &Client, reviewer: &str, value: &Value) -> Result<ListedE
         "PR #{number} must be open and not merged"
     );
     let url = string(value, "html_url")?;
-    validate_url(url, &client.host, &client.repo, number)?;
+    validate_pr_url(url, &client.host, &client.repo, number)?;
     let base_repo = string(&value["base"]["repo"], "full_name")?;
-    validate_repo(base_repo)?;
+    validate_repo(base_repo).context("Invalid PR repository identity")?;
     ensure!(
         base_repo.eq_ignore_ascii_case(&client.repo),
         "PR #{number} base repository does not match this client"
     );
     let base_ref = string(&value["base"], "ref")?;
     let head_ref = string(&value["head"], "ref")?;
-    validate_ref(base_ref)?;
-    validate_ref(head_ref)?;
+    validate_bookmark(base_ref).context("Invalid PR branch ref")?;
+    validate_bookmark(head_ref).context("Invalid PR branch ref")?;
     if value["head"].get("repo").is_some_and(Value::is_null) {
         return Ok(ListedEntry::Deleted(DeletedHead {
             number,
@@ -826,11 +828,11 @@ fn parse_entry(client: &Client, reviewer: &str, value: &Value) -> Result<ListedE
         }));
     }
     let head_repo = string(&value["head"]["repo"], "full_name")?;
-    validate_repo(head_repo)?;
+    validate_repo(head_repo).context("Invalid PR repository identity")?;
     let head_sha = sha(&value["head"])?;
     let base_sha = sha(&value["base"])?;
     let author = string(&value["user"], "login")?;
-    validate_author(author)?;
+    validate_login(author).context("Invalid PR author login")?;
     Ok(ListedEntry::Available(Box::new(StackEntry {
         pr: PullRequest {
             host: client.host.to_ascii_lowercase(),
@@ -865,94 +867,6 @@ fn sha(value: &Value) -> Result<String> {
     let sha = string(value, "sha")?;
     validate_sha(sha)?;
     Ok(sha.to_ascii_lowercase())
-}
-
-fn validate_sha(sha: &str) -> Result<()> {
-    ensure!(
-        matches!(sha.len(), 40 | 64) && sha.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Expected a full hexadecimal Git object ID (40 or 64 characters)"
-    );
-    Ok(())
-}
-
-fn validate_author(author: &str) -> Result<()> {
-    let login = author.strip_suffix("[bot]").unwrap_or(author);
-    ensure!(
-        login
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-            && login
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
-        "Invalid PR author login"
-    );
-    Ok(())
-}
-
-fn validate_repo(repo: &str) -> Result<()> {
-    let (owner, name) = repo
-        .split_once('/')
-        .context("Repository must be owner/repo")?;
-    ensure!(
-        owner
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-            && owner
-                .as_bytes()
-                .last()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            && owner
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-            && !name.is_empty()
-            && name != "."
-            && name != ".."
-            && !name.starts_with('-')
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "Invalid PR repository identity"
-    );
-    Ok(())
-}
-
-fn validate_ref(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name != "@"
-            && !name.starts_with('-')
-            && !name.ends_with('.')
-            && !name.contains("..")
-            && !name.contains("@{")
-            && !name
-                .chars()
-                .any(|c| c.is_control() || c == ' ' || "~^:?*[\\".contains(c))
-            && !name
-                .split('/')
-                .any(|s| s.is_empty() || s.starts_with('.') || s.ends_with(".lock")),
-        "Invalid PR branch ref"
-    );
-    Ok(())
-}
-
-fn validate_url(url: &str, host: &str, repo: &str, number: u64) -> Result<()> {
-    let parts: Vec<_> = url
-        .strip_prefix("https://")
-        .context("PR URL must use HTTPS")?
-        .trim_end_matches('/')
-        .split('/')
-        .collect();
-    ensure!(
-        parts.len() == 5
-            && parts[0].eq_ignore_ascii_case(host)
-            && format!("{}/{}", parts[1], parts[2]).eq_ignore_ascii_case(repo)
-            && parts[3] == "pull"
-            && parts[4] == number.to_string(),
-        "PR URL does not match its host, repository, and number"
-    );
-    Ok(())
 }
 
 fn escaped(value: &str) -> String {
