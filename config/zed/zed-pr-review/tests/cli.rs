@@ -1322,3 +1322,131 @@ fn request_changes_then_followup_and_reopen_after_author_push() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn finish_releases_workspace_lock_so_navigation_succeeds_during_submission() -> Result<()> {
+    let fx = StackFixture::new()?;
+
+    // 1. Open PR #101 (checks out review/pr-101 with child review/pr-102).
+    let open = fx.run_cli(&["--pr", "101", "open"], "", &[])?;
+    assert!(
+        open.status.success(),
+        "open failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&open.stdout),
+        String::from_utf8_lossy(&open.stderr)
+    );
+
+    // 2. Start `finish` on PR #101 using a pausing editor to simulate an in-flight submission.
+    let ready_flag = fx._temp.path().join("editor-ready");
+    let release_flag = fx._temp.path().join("editor-release");
+    let pausing_editor = fx.bin_dir.join("pausing-editor");
+    write_executable(
+        &pausing_editor,
+        &format!(
+            r#"#!/bin/sh
+touch "{ready}"
+while [ ! -f "{release}" ]; do
+    sleep 0.05
+done
+printf 'Approved while moving\n' > "$1"
+"#,
+            ready = ready_flag.display(),
+            release = release_flag.display(),
+        ),
+    )?;
+
+    let mut finish_cmd = Command::new(BIN);
+    finish_cmd
+        .current_dir(&fx.root)
+        .env("PATH", fx.path_env())
+        .env("ZED_WORKTREE_ROOT", &fx.root)
+        .args(["--editor", pausing_editor.to_str().unwrap(), "finish"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut finish_child = finish_cmd.spawn().context("spawn finish")?;
+    if let Some(mut stdin) = finish_child.stdin.take() {
+        stdin.write_all(b"3\n1\n")?;
+    }
+
+    // Wait until the editor is running (workspace lock must already be released).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !ready_flag.exists() {
+        if let Some(status) = finish_child.try_wait()? {
+            let out = finish_child.wait_with_output()?;
+            anyhow::bail!(
+                "finish exited prematurely ({status}):\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for pausing editor to start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // 3. A second `finish` on the same PR is still blocked by the per-draft lock (not the workspace lock).
+    let concurrent_same = fx.run_cli(&["finish"], "3\n2\n", &[])?;
+    assert!(
+        !concurrent_same.status.success(),
+        "concurrent finish on the same PR should be blocked by its draft lock"
+    );
+    let concurrent_err = String::from_utf8_lossy(&concurrent_same.stderr);
+    assert!(
+        concurrent_err.contains("Another review command is using")
+            && !concurrent_err.contains("scratch/zed-pr-review/workspace"),
+        "expected per-draft lock error, got:\n{concurrent_err}"
+    );
+
+    // 4. Moving the workspace with `sf` (ctrl-shift-k) succeeds immediately while `finish` is in flight.
+    let sf = fx.run_cli(&["sf"], "", &[])?;
+    assert!(
+        sf.status.success(),
+        "sf failed while finish was in flight:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sf.stdout),
+        String::from_utf8_lossy(&sf.stderr)
+    );
+    let bookmarks_after_sf = jj_output(
+        &fx.root,
+        &["log", "--no-graph", "-r", "@", "-T", "bookmarks"],
+    )?;
+    assert!(
+        bookmarks_after_sf.contains("review/pr-102"),
+        "expected @ on review/pr-102, got: {bookmarks_after_sf}"
+    );
+
+    // 5. Release the editor and verify PR #101's submission completes even though @ moved to PR #102.
+    fs::write(&release_flag, b"go")?;
+    let finish_out = finish_child.wait_with_output().context("wait finish")?;
+    assert!(
+        finish_out.status.success(),
+        "finish failed after moving workspace:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&finish_out.stdout),
+        String::from_utf8_lossy(&finish_out.stderr)
+    );
+
+    let payloads_raw = fs::read_to_string(&fx.gh_payloads)?;
+    let payloads: Vec<serde_json::Value> = payloads_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert_eq!(payloads.len(), 1);
+    assert_eq!(payloads[0]["pr"], 101);
+    assert_eq!(payloads[0]["payload"]["event"], "APPROVE");
+    assert_eq!(payloads[0]["payload"]["body"], "Approved while moving");
+
+    // Workspace remains on review/pr-102.
+    let bookmarks_after_finish = jj_output(
+        &fx.root,
+        &["log", "--no-graph", "-r", "@", "-T", "bookmarks"],
+    )?;
+    assert!(
+        bookmarks_after_finish.contains("review/pr-102"),
+        "expected @ to stay on review/pr-102, got: {bookmarks_after_finish}"
+    );
+
+    Ok(())
+}

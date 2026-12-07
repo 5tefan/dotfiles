@@ -470,6 +470,14 @@ fn run(cli: Cli) -> Result<()> {
         active_review = review_entry;
         prepare_directory(&root, &git_dir, &state_dir, Some(&current.head_sha))?;
         let store = Store::open(&state_dir, &current)?;
+        if active_review.is_some()
+            && matches!(
+                cli.command,
+                Action::SubmitComment | Action::Approve | Action::RequestChanges
+            )
+        {
+            workspace_lock.take();
+        }
         let draft = store.load()?.unwrap_or_else(|| Draft::new(current.clone()));
         (client, current, store, draft)
     };
@@ -1059,17 +1067,24 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
     let state = chosen_state(cli, &root)?;
     let git_dir = workspace_git_dir(&root)?;
     let state = prepare_directory(&root, &git_dir, &state, None)?;
-    let _workspace = Store::at(&state.join("workspace"))?;
-
-    let Some((entry, current_rev)) = review_stack::current_review(&root, &state)? else {
-        if matches!(cli.command, Action::Finish) {
-            return finish_stack_feedback(&root, &state);
-        }
-        anyhow::bail!(
-            "Not on a PR review revision. Check out a review/pr-* revision, or run `zed-pr-review close` to clean up the stack."
-        );
+    // Capture the active review revision and acquire its per-draft lock under the
+    // workspace lock, then release the workspace lock immediately so the user can
+    // move @ (ctrl-shift-k/j or ctrl-shift-l) while the menu, editor, or GitHub
+    // submission runs.
+    let (entry, current_rev, store) = {
+        let _workspace = Store::at(&state.join("workspace"))?;
+        let Some((entry, current_rev)) = review_stack::current_review(&root, &state)? else {
+            drop(_workspace);
+            if matches!(cli.command, Action::Finish) {
+                return finish_stack_feedback(&root, &state);
+            }
+            anyhow::bail!(
+                "Not on a PR review revision. Check out a review/pr-* revision, or run `zed-pr-review close` to clean up the stack."
+            );
+        };
+        let store = Store::open(&state, &entry.pr)?;
+        (entry, current_rev, store)
     };
-    let store = Store::open(&state, &entry.pr)?;
     let mut draft = store
         .load()?
         .unwrap_or_else(|| Draft::new(entry.pr.clone()));
@@ -1099,6 +1114,8 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
     };
 
     if choice == ReviewAction::CloseStack {
+        drop(store);
+        let _workspace = Store::at(&state.join("workspace"))?;
         return review_stack::close_stack(&root, &state);
     }
 
@@ -1116,13 +1133,9 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
         return Ok(());
     }
 
-    // Re-verify @ did not move or get edited before submitting.
-    let still_rev = review_stack::current_revision(&root)?;
     ensure!(
-        still_rev.change_id == entry.change_id
-            && still_rev.commit_id == entry.commit_id
-            && current_rev.commit_id == entry.commit_id,
-        "Review revision changed or has local edits; no action was taken"
+        current_rev.commit_id == entry.commit_id,
+        "Review revision has local edits; no action was taken"
     );
 
     let client = Client {
@@ -1614,13 +1627,10 @@ fn list(draft: &Draft, draft_dir: &Path, json_output: bool) -> Result<()> {
 }
 
 fn fresh(client: &Client, draft: &Draft, review_entry: Option<&ReviewEntry>) -> Result<()> {
-    if let Some(entry) = review_entry {
-        let rev = review_stack::current_revision(&client.root)?;
-        ensure!(
-            rev.change_id == entry.change_id && rev.commit_id == entry.commit_id,
-            "Review revision changed or has local edits; nothing submitted"
-        );
-    } else {
+    // For review-stack entries, @ was captured and verified at invocation time so the
+    // user can safely move the workspace while editing a summary or waiting on GitHub.
+    // Non-review checkouts still re-verify the working copy.
+    if review_entry.is_none() {
         client.ensure_checkout(&draft.pr)?;
     }
     let current = client.read_pr(draft.pr.number)?;
