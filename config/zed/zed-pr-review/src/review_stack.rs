@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::github::Client;
+use crate::jj::{jj_command, validate_change_id, validate_sha};
 use crate::model::{ChangedFile, Comment, PullRequest};
 use crate::selection::validate_comment;
 use crate::stack::Stack;
@@ -19,6 +21,7 @@ use crate::store::{Draft, Store, draft_key};
 pub const BOOKMARK_PREFIX: &str = "review/pr-";
 const META_VERSION: u32 = 1;
 const REVIEW_AUTHOR_EMAIL: &str = "review@zed-pr-review.local";
+const MAX_PARALLEL_FILE_FETCHES: usize = 6;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReviewStackMeta {
@@ -74,7 +77,7 @@ fn stack_meta_path(state: &Path) -> PathBuf {
 /// Build or refresh the local `jj` review stack for the connected PR stack
 /// containing `target`, then switch `@` to `target`'s review revision.
 pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result<ReviewEntry> {
-    let stack = Stack::discover(client, target)?;
+    let stack = Stack::discover_fast(client, target)?;
     let dir = reviews_dir(state);
     fs::create_dir_all(&dir)
         .with_context(|| format!("Cannot create review stack directory {}", dir.display()))?;
@@ -82,20 +85,75 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
     let existing_meta = load_meta(state).ok().flatten();
     let current_is_review = current_review(&client.root, state).ok().flatten().is_some();
     let previous_commit = match (&existing_meta, current_is_review) {
-        (Some(meta), true) if !meta.previous_commit.is_empty() => meta.previous_commit.clone(),
+        (Some(meta), true)
+            if !meta.previous_commit.is_empty()
+                && validate_sha(&meta.previous_commit, "previous_commit").is_ok() =>
+        {
+            meta.previous_commit.clone()
+        }
         _ => client.checkout_commit()?,
     };
 
-    let mut built: BTreeMap<u64, ReviewEntry> = BTreeMap::new();
-    let mut obsolete_changes: Vec<String> = Vec::new();
     let order = stack.topological_order();
+    let fetch_targets: Vec<(&PullRequest, &str)> = order
+        .iter()
+        .map(|entry| (&entry.pr, entry.base_ref.as_str()))
+        .collect();
+    client.fetch_review_stack_prs(&fetch_targets)?;
+
+    // Phase 1: compute merge-bases and determine which review revisions can be reused.
+    let mut merge_bases: HashMap<u64, String> = HashMap::with_capacity(order.len());
+    let mut reused: BTreeMap<u64, ReviewEntry> = BTreeMap::new();
+    let mut obsolete_changes: Vec<String> = Vec::new();
+    let mut to_build: Vec<u64> = Vec::new();
 
     for stack_entry in &order {
         let pr = &stack_entry.pr;
-        println!("Preparing PR #{} — {}", pr.number, single_line(&pr.title));
-        client.fetch_pr(pr)?;
         let merge_base = client.merge_base(pr)?;
+        let known_parent_commit = if let Some(parent_stack_entry) = stack.parent_of(pr.number)
+            && merge_base.eq_ignore_ascii_case(&parent_stack_entry.pr.head_sha)
+        {
+            reused
+                .get(&parent_stack_entry.pr.number)
+                .map(|parent_review| parent_review.commit_id.clone())
+        } else {
+            Some(merge_base.clone())
+        };
+        merge_bases.insert(pr.number, merge_base);
 
+        let existing = load_entry(state, pr.number).ok().flatten();
+        match (existing, known_parent_commit) {
+            (Some(existing), Some(parent_commit_id))
+                if can_reuse(&client.root, &existing, pr, &parent_commit_id)? =>
+            {
+                reused.insert(pr.number, existing);
+            }
+            (Some(existing), _) => {
+                obsolete_changes.push(existing.change_id);
+                to_build.push(pr.number);
+            }
+            (None, _) => {
+                to_build.push(pr.number);
+            }
+        }
+    }
+
+    // Phase 2: fetch changed files in parallel (capped at MAX_PARALLEL_FILE_FETCHES)
+    // for all PRs that need new review revisions.
+    let mut fetched_files = fetch_files_parallel(client, &to_build)?;
+
+    // Phase 3: build any missing review revisions in topological order and reconcile drafts.
+    let mut built: BTreeMap<u64, ReviewEntry> = BTreeMap::new();
+    for stack_entry in &order {
+        let pr = &stack_entry.pr;
+        println!("Preparing PR #{} — {}", pr.number, single_line(&pr.title));
+        if let Some(existing) = reused.remove(&pr.number) {
+            reconcile_draft_on_refresh(client, state, pr, &existing.files)?;
+            built.insert(pr.number, existing);
+            continue;
+        }
+
+        let merge_base = &merge_bases[&pr.number];
         let (parent_commit_id, behind_parent) = if let Some(parent_stack_entry) =
             stack.parent_of(pr.number)
             && let Some(parent_review) = built.get(&parent_stack_entry.pr.number)
@@ -109,18 +167,9 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
             (merge_base.clone(), None)
         };
 
-        let existing = load_entry(state, pr.number).ok().flatten();
-        if let Some(existing) = existing
-            && can_reuse(&client.root, &existing, pr, &parent_commit_id)?
-        {
-            reconcile_draft_on_refresh(client, state, pr, &existing.files)?;
-            built.insert(pr.number, existing);
-            continue;
-        } else if let Some(existing) = load_entry(state, pr.number).ok().flatten() {
-            obsolete_changes.push(existing.change_id);
-        }
-
-        let files = client.files(pr.number)?;
+        let files = fetched_files
+            .remove(&pr.number)
+            .with_context(|| format!("Missing fetched files for PR #{}", pr.number))?;
         let bookmark = bookmark_name(pr.number);
         let (change_id, commit_id) = create_review_revision(
             &client.root,
@@ -163,10 +212,12 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
     edit_change(&client.root, &target_entry.change_id)?;
 
     // Abandon any superseded review revisions now that @ has moved to the target.
-    for old_change in obsolete_changes {
-        if old_change != target_entry.change_id {
-            let _ = abandon_change(&client.root, &old_change);
-        }
+    let to_abandon: Vec<String> = obsolete_changes
+        .into_iter()
+        .filter(|old_change| old_change != &target_entry.change_id)
+        .collect();
+    if let Err(error) = abandon_changes(&client.root, &to_abandon) {
+        eprintln!("Warning: could not abandon superseded review revisions: {error}");
     }
 
     println!(
@@ -176,6 +227,42 @@ pub fn open_stack(client: &Client, target: &PullRequest, state: &Path) -> Result
     println!("Previous work is preserved. Return with: jj edit {previous_commit}");
     println!("If that revision is immutable, use: jj new {previous_commit}");
     Ok(target_entry)
+}
+
+fn fetch_files_parallel(
+    client: &Client,
+    pr_numbers: &[u64],
+) -> Result<HashMap<u64, Vec<ChangedFile>>> {
+    if pr_numbers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    type PrFilesResult = Result<(u64, Vec<ChangedFile>)>;
+    let next_index = AtomicUsize::new(0);
+    let results: Mutex<Vec<PrFilesResult>> = Mutex::new(Vec::with_capacity(pr_numbers.len()));
+    let workers = pr_numbers.len().min(MAX_PARALLEL_FILE_FETCHES);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_index.fetch_add(1, Ordering::Relaxed);
+                    if idx >= pr_numbers.len() {
+                        break;
+                    }
+                    let number = pr_numbers[idx];
+                    let res = client.files(number).map(|files| (number, files));
+                    results.lock().unwrap().push(res);
+                }
+            });
+        }
+    });
+
+    let mut map = HashMap::with_capacity(pr_numbers.len());
+    for res in results.into_inner().unwrap() {
+        let (number, files) = res?;
+        map.insert(number, files);
+    }
+    Ok(map)
 }
 
 /// Look up the active `ReviewEntry` matching a `jj` change ID, if any.
@@ -203,10 +290,12 @@ pub fn current_review(root: &Path, state: &Path) -> Result<Option<(ReviewEntry, 
 pub fn close_stack(root: &Path, state: &Path) -> Result<()> {
     let meta = load_meta(state).ok().flatten();
     let entries = load_all_entries(state);
+    let mut errors: Vec<String> = Vec::new();
 
     // Move @ off the review stack before abandoning review revisions.
     if let Some(meta) = &meta
         && !meta.previous_commit.is_empty()
+        && validate_sha(&meta.previous_commit, "previous_commit").is_ok()
         && commit_exists(root, &meta.previous_commit)?
     {
         if is_immutable(root, &meta.previous_commit)? {
@@ -223,33 +312,89 @@ pub fn close_stack(root: &Path, state: &Path) -> Result<()> {
             )?;
         }
         println!("Returned to previous work ({}).", meta.previous_commit);
-    } else if current_review(root, state).ok().flatten().is_some() {
-        let _ = run_jj(root, &["new", "trunk()"], "leave the review stack");
+    } else if current_review(root, state).ok().flatten().is_some()
+        && let Err(error) = run_jj(root, &["new", "trunk()"], "leave the review stack")
+    {
+        errors.push(format!("Could not leave review stack via trunk(): {error}"));
     }
 
-    let mut bookmarks: BTreeSet<String> = entries.iter().map(|e| e.bookmark.clone()).collect();
-    for existing in list_review_bookmarks(root) {
-        bookmarks.insert(existing);
-    }
-    for bookmark in &bookmarks {
-        let _ = run_jj(
-            root,
-            &["bookmark", "forget", bookmark],
-            "forget review bookmark",
-        );
+    let bookmarks: BTreeSet<String> = list_review_bookmarks(root).into_iter().collect();
+    if !bookmarks.is_empty() {
+        let mut args: Vec<&str> = Vec::with_capacity(bookmarks.len() + 2);
+        args.push("bookmark");
+        args.push("forget");
+        args.extend(bookmarks.iter().map(String::as_str));
+        if let Err(error) = run_jj(root, &args, "forget review bookmarks") {
+            errors.push(format!("Could not forget review bookmarks: {error}"));
+        }
     }
 
-    for entry in &entries {
-        let _ = abandon_change(root, &entry.change_id);
-        let _ = fs::remove_file(entry_path(state, entry.pr.number));
+    let change_ids: Vec<String> = entries.iter().map(|e| e.change_id.clone()).collect();
+    let mut cleaned = 0usize;
+    let mut all_abandoned = true;
+    if !change_ids.is_empty() {
+        match abandon_changes(root, &change_ids) {
+            Ok(()) => {
+                for entry in &entries {
+                    match fs::remove_file(entry_path(state, entry.pr.number)) {
+                        Ok(()) => cleaned += 1,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            cleaned += 1;
+                        }
+                        Err(error) => {
+                            all_abandoned = false;
+                            errors.push(format!(
+                                "Could not remove metadata for PR #{}: {error}",
+                                entry.pr.number
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(batch_error) => {
+                all_abandoned = false;
+                errors.push(format!(
+                    "Could not batch-abandon review revisions ({batch_error})"
+                ));
+                for entry in &entries {
+                    match abandon_change(root, &entry.change_id) {
+                        Ok(()) => match fs::remove_file(entry_path(state, entry.pr.number)) {
+                            Ok(()) => cleaned += 1,
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                cleaned += 1;
+                            }
+                            Err(error) => errors.push(format!(
+                                "Could not remove metadata for PR #{}: {error}",
+                                entry.pr.number
+                            )),
+                        },
+                        Err(error) => errors.push(format!(
+                            "Could not abandon review revision for PR #{}: {error}",
+                            entry.pr.number
+                        )),
+                    }
+                }
+            }
+        }
     }
-    let _ = fs::remove_file(stack_meta_path(state));
+
+    if all_abandoned
+        && let Err(error) = fs::remove_file(stack_meta_path(state))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        errors.push(format!("Could not remove stack metadata: {error}"));
+    }
 
     println!(
-        "Closed review stack ({} PR{} cleaned up). Drafts and receipts are preserved.",
-        entries.len(),
-        if entries.len() == 1 { "" } else { "s" }
+        "Closed review stack ({cleaned} PR{} cleaned up). Drafts and receipts are preserved.",
+        if cleaned == 1 { "" } else { "s" }
     );
+    if !errors.is_empty() {
+        bail!(
+            "Review stack cleanup encountered errors:\n- {}",
+            errors.join("\n- ")
+        );
+    }
     Ok(())
 }
 
@@ -466,6 +611,8 @@ fn create_review_revision(
     pr: &PullRequest,
     behind_parent: Option<u64>,
 ) -> Result<(String, String)> {
+    validate_sha(parent_commit_id, "parent commit")?;
+    validate_sha(head_sha, "PR head")?;
     let before = child_change_ids(root, parent_commit_id)?;
     let author_name = format!("PR Review ({})", sanitize_author(&pr.author));
     let description = format_description(pr, behind_parent);
@@ -502,35 +649,45 @@ fn create_review_revision(
         created.len()
     );
     let change_id = created.pop().unwrap();
+    validate_change_id(&change_id, "created review")?;
     let change_rev = format!("change_id(\"{change_id}\")");
 
-    run_jj(
-        root,
-        &["restore", "--from", head_sha, "--to", &change_rev],
-        "populate review revision tree from PR head",
-    )?;
-    run_jj(
-        root,
-        &[
-            "bookmark",
-            "set",
-            bookmark,
-            "-r",
-            &change_rev,
-            "--allow-backwards",
-        ],
-        "point review bookmark at revision",
-    )?;
-    let commit_id = run_jj(
-        root,
-        &["log", "-r", &change_rev, "--no-graph", "-T", "commit_id"],
-        "read created review commit ID",
-    )?
-    .trim()
-    .to_owned();
-    ensure!(!commit_id.is_empty(), "Created review commit ID is empty");
+    let populate = (|| -> Result<String> {
+        run_jj(
+            root,
+            &["restore", "--from", head_sha, "--to", &change_rev],
+            "populate review revision tree from PR head",
+        )?;
+        run_jj(
+            root,
+            &[
+                "bookmark",
+                "set",
+                bookmark,
+                "-r",
+                &change_rev,
+                "--allow-backwards",
+            ],
+            "point review bookmark at revision",
+        )?;
+        let commit_id = run_jj(
+            root,
+            &["log", "-r", &change_rev, "--no-graph", "-T", "commit_id"],
+            "read created review commit ID",
+        )?
+        .trim()
+        .to_owned();
+        validate_sha(&commit_id, "created review commit")?;
+        Ok(commit_id)
+    })();
 
-    Ok((change_id, commit_id))
+    match populate {
+        Ok(commit_id) => Ok((change_id, commit_id)),
+        Err(error) => {
+            let _ = abandon_change(root, &change_id);
+            Err(error)
+        }
+    }
 }
 
 fn can_reuse(
@@ -546,6 +703,12 @@ fn can_reuse(
     {
         return Ok(false);
     }
+    if validate_change_id(&existing.change_id, "existing review").is_err()
+        || validate_sha(&existing.commit_id, "existing review commit").is_err()
+        || validate_sha(parent_commit_id, "parent commit").is_err()
+    {
+        return Ok(false);
+    }
     let revset = format!("change_id(\"{}\") & ::visible_heads()", existing.change_id);
     let Ok(output) = run_jj(
         root,
@@ -555,7 +718,7 @@ fn can_reuse(
             &revset,
             "--no-graph",
             "-T",
-            r#"commit_id ++ "\t" ++ divergent ++ "\n""#,
+            r#"commit_id ++ "\t" ++ divergent ++ "\t" ++ json(local_bookmarks.map(|b| b.name())) ++ "\t" ++ json(local_bookmarks.map(|b| b.conflict())) ++ "\n""#,
         ],
         "check existing review revision",
     ) else {
@@ -565,28 +728,41 @@ fn can_reuse(
     if lines.len() != 1 {
         return Ok(false);
     }
-    let Some((commit_id, divergent)) = lines[0].split_once('\t') else {
-        return Ok(false);
-    };
-    if commit_id.trim() != existing.commit_id || divergent.trim() != "false" {
+    let fields: Vec<_> = lines[0].split('\t').collect();
+    if fields.len() != 4 {
         return Ok(false);
     }
-    let _ = run_jj(
-        root,
-        &[
-            "bookmark",
-            "set",
-            &existing.bookmark,
-            "-r",
-            &format!("change_id(\"{}\")", existing.change_id),
-            "--allow-backwards",
-        ],
-        "ensure review bookmark points to existing revision",
-    );
+    let commit_id = fields[0].trim();
+    let divergent = fields[1].trim();
+    if commit_id != existing.commit_id || divergent != "false" {
+        return Ok(false);
+    }
+    let bookmark_names: Vec<String> = serde_json::from_str(fields[2]).unwrap_or_default();
+    let bookmark_conflicts: Vec<bool> = serde_json::from_str(fields[3]).unwrap_or_default();
+    let has_clean_bookmark = bookmark_names.len() == bookmark_conflicts.len()
+        && bookmark_names
+            .iter()
+            .zip(bookmark_conflicts.iter())
+            .any(|(name, &conflict)| name == &existing.bookmark && !conflict);
+    if !has_clean_bookmark {
+        run_jj(
+            root,
+            &[
+                "bookmark",
+                "set",
+                &existing.bookmark,
+                "-r",
+                &format!("change_id(\"{}\")", existing.change_id),
+                "--allow-backwards",
+            ],
+            "ensure review bookmark points to existing revision",
+        )?;
+    }
     Ok(true)
 }
 
 fn child_change_ids(root: &Path, parent_commit_id: &str) -> Result<HashSet<String>> {
+    validate_sha(parent_commit_id, "parent commit")?;
     let revset = format!("children({parent_commit_id})");
     let output = run_jj(
         root,
@@ -609,34 +785,58 @@ fn child_change_ids(root: &Path, parent_commit_id: &str) -> Result<HashSet<Strin
 }
 
 fn edit_change(root: &Path, change_id: &str) -> Result<()> {
+    validate_change_id(change_id, "target review")?;
     let revset = format!("change_id(\"{change_id}\")");
     run_jj(root, &["edit", &revset], "check out review revision")?;
     Ok(())
 }
 
 fn abandon_change(root: &Path, change_id: &str) -> Result<()> {
-    let revset = format!("change_id(\"{change_id}\") & ::visible_heads()");
+    abandon_changes(root, &[change_id.to_owned()])
+}
+
+fn abandon_changes(root: &Path, change_ids: &[String]) -> Result<()> {
+    if change_ids.is_empty() {
+        return Ok(());
+    }
+    let mut unique: Vec<&str> = Vec::with_capacity(change_ids.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(change_ids.len());
+    for id in change_ids {
+        validate_change_id(id, "abandoned review")?;
+        if seen.insert(id.as_str()) {
+            unique.push(id.as_str());
+        }
+    }
+    let union = unique
+        .iter()
+        .map(|id| format!("change_id(\"{id}\")"))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let revset = format!("({union}) & ::visible_heads()");
     let output = run_jj(
         root,
         &["log", "-r", &revset, "--no-graph", "-T", "change_id"],
-        "check review revision before abandon",
+        "check review revisions before abandon",
     )?;
     if output.trim().is_empty() {
         return Ok(());
     }
-    run_jj(root, &["abandon", &revset], "abandon review revision")?;
+    run_jj(root, &["abandon", &revset], "abandon review revisions")?;
     Ok(())
 }
 
 fn commit_exists(root: &Path, commit_id: &str) -> Result<bool> {
-    let output = jj_command(root)
-        .args(["log", "-r", commit_id, "--no-graph", "-T", "commit_id"])
+    validate_sha(commit_id, "previous commit")?;
+    let revset = format!("{commit_id} & ::visible_heads()");
+    let output = jj_command(root, false)
+        .args(["log", "-r", &revset, "--no-graph", "-T", "commit_id"])
         .output()
         .context("Cannot run jj to check previous commit")?;
     Ok(output.status.success() && !String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
 fn is_immutable(root: &Path, commit_id: &str) -> Result<bool> {
+    validate_sha(commit_id, "previous commit")?;
     let output = run_jj(
         root,
         &["log", "-r", commit_id, "--no-graph", "-T", "immutable"],
@@ -700,12 +900,26 @@ fn sanitize_author(author: &str) -> String {
     }
 }
 
+fn validate_entry(entry: &ReviewEntry) -> Result<()> {
+    validate_change_id(&entry.change_id, "review entry")?;
+    validate_sha(&entry.commit_id, "review entry commit")?;
+    validate_sha(&entry.parent_commit_id, "review entry parent commit")?;
+    validate_sha(&entry.pr.head_sha, "PR head")?;
+    validate_sha(&entry.pr.base_sha, "PR base")?;
+    Ok(())
+}
+
 fn load_meta(state: &Path) -> Result<Option<ReviewStackMeta>> {
     let path = stack_meta_path(state);
     match fs::read(&path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
-            format!("Invalid review stack metadata at {}", path.display())
-        })?)),
+        Ok(bytes) => {
+            let meta: ReviewStackMeta = serde_json::from_slice(&bytes)
+                .with_context(|| format!("Invalid review stack metadata at {}", path.display()))?;
+            if !meta.previous_commit.is_empty() {
+                validate_sha(&meta.previous_commit, "previous_commit")?;
+            }
+            Ok(Some(meta))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
     }
@@ -714,9 +928,12 @@ fn load_meta(state: &Path) -> Result<Option<ReviewStackMeta>> {
 pub fn load_entry(state: &Path, number: u64) -> Result<Option<ReviewEntry>> {
     let path = entry_path(state, number);
     match fs::read(&path) {
-        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
-            format!("Invalid review entry at {}", path.display())
-        })?)),
+        Ok(bytes) => {
+            let entry: ReviewEntry = serde_json::from_slice(&bytes)
+                .with_context(|| format!("Invalid review entry at {}", path.display()))?;
+            validate_entry(&entry)?;
+            Ok(Some(entry))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
     }
@@ -804,6 +1021,7 @@ fn load_all_entries(state: &Path) -> Vec<ReviewEntry> {
         }
         if let Ok(bytes) = fs::read(item.path())
             && let Ok(entry) = serde_json::from_slice::<ReviewEntry>(&bytes)
+            && validate_entry(&entry).is_ok()
         {
             entries.push(entry);
         }
@@ -829,18 +1047,8 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-fn jj_command(root: &Path) -> Command {
-    let mut command = Command::new("jj");
-    command
-        .current_dir(root)
-        .env("JJ_PAGER", "cat")
-        .env("PAGER", "cat")
-        .args(["--no-pager", "--color=never"]);
-    command
-}
-
 fn run_jj(root: &Path, args: &[&str], action: &str) -> Result<String> {
-    let output = jj_command(root)
+    let output = jj_command(root, false)
         .args(args)
         .output()
         .with_context(|| format!("Cannot run jj to {action}"))?;

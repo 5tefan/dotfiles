@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::model::Comment;
 use anyhow::{Context, Result, ensure};
 
@@ -5,20 +7,37 @@ const REFERENCE_PREFIX: &str = "#|";
 const CONTEXT_LINES: usize = 5;
 const AGENT_SIGNATURE: &str = r"\- an agent";
 
-/// Deterministically wrap raw Markdown in a continuous blockquote followed by `\- an agent`.
-/// Idempotent when given text that is already formatted in this exact shape.
-pub fn format_agent_body(raw: &str) -> Result<String> {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+/// Normalize `\r\n` and bare `\r` to `\n` and trim leading and trailing blank lines.
+pub fn trim_blank_edges(text: &str) -> String {
+    let normalized = normalize_newlines(text);
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let first = lines
-        .iter()
-        .position(|line| !line.trim().is_empty())
-        .context("Agent comment body must not be blank")?;
+    let Some(first) = lines.iter().position(|line| !line.trim().is_empty()) else {
+        return String::new();
+    };
     let last = lines
         .iter()
         .rposition(|line| !line.trim().is_empty())
         .unwrap_or(first);
-    let trimmed = &lines[first..=last];
+    lines[first..=last].join("\n")
+}
+
+/// Deterministically wrap raw Markdown in a continuous blockquote followed by `\- an agent`.
+/// Idempotent when given text that is already formatted in this exact shape.
+pub fn format_agent_body(raw: &str) -> Result<String> {
+    let trimmed_text = trim_blank_edges(raw);
+    ensure!(
+        !trimmed_text.is_empty(),
+        "Agent comment body must not be blank"
+    );
+    let trimmed: Vec<&str> = trimmed_text.split('\n').collect();
 
     // Keep idempotent so re-formatting already-formatted agent text does not double-quote or double-sign.
     if trimmed.len() >= 3
@@ -28,7 +47,7 @@ pub fn format_agent_body(raw: &str) -> Result<String> {
             .iter()
             .all(|line| *line == ">" || line.starts_with("> "))
     {
-        return Ok(trimmed.join("\n"));
+        return Ok(trimmed_text);
     }
 
     let mut out = String::new();
@@ -145,7 +164,11 @@ fn append_code_context(
     label: &str,
 ) -> Result<()> {
     let content = std::str::from_utf8(blob).context("Comment context must be UTF-8 text")?;
-    let content = content.replace("\r\n", "\n");
+    let content: Cow<'_, str> = if content.contains('\r') {
+        Cow::Owned(content.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(content)
+    };
     ensure!(
         !content.contains(['\0', '\r']),
         "Comment context contains NUL or bare CR characters"
@@ -175,7 +198,7 @@ fn append_code_context(
 // Prefix every physical line, including lines embedded in paths or comment bodies.
 // Normalize CR here too so an editor cannot turn it into an unprefixed line.
 fn reference(template: &mut String, text: &str) {
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = normalize_newlines(text);
     for line in text.split('\n') {
         template.push_str(REFERENCE_PREFIX);
         if !line.is_empty() {
@@ -188,7 +211,8 @@ fn reference(template: &mut String, text: &str) {
 
 /// Reserve #| for references rather than stripping Markdown headings from summaries.
 pub fn review_summary(message: &str) -> String {
-    message
+    let normalized = normalize_newlines(message);
+    normalized
         .split_inclusive('\n')
         .filter(|line| !line.trim_start().starts_with(REFERENCE_PREFIX))
         .collect()
@@ -267,13 +291,18 @@ mod tests {
         let message = "# Summary\r\n\r\nLooks good.\r\n#| context\r\n  #| edited reference\r\n## Follow-up\r\nA literal #| inside prose stays.\r\n#|";
         assert_eq!(
             review_summary(message),
-            "# Summary\r\n\r\nLooks good.\r\n## Follow-up\r\nA literal #| inside prose stays.\r\n"
+            "# Summary\n\nLooks good.\n## Follow-up\nA literal #| inside prose stays.\n"
         );
         assert_eq!(
             review_summary("Summary without newline"),
             "Summary without newline"
         );
         assert!(review_summary("\n\t#| reference only\n").trim().is_empty());
+        assert_eq!(
+            trim_blank_edges("\r\n  \n  first\r\n\r\nsecond\r  \n"),
+            "  first\n\nsecond"
+        );
+        assert_eq!(trim_blank_edges(" \r\n\t\r "), "");
     }
 
     #[test]

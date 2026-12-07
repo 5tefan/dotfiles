@@ -118,6 +118,30 @@ impl Stack {
         Ok(stack)
     }
 
+    /// Fast stack discovery using a single GraphQL query for `viewer` and all open PRs,
+    /// falling back to the REST `Stack::discover` flow when GraphQL is unavailable.
+    pub fn discover_fast(client: &Client, current: &PullRequest) -> Result<Self> {
+        ensure!(
+            client.host == current.host
+                && client.repo == current.repo
+                && client.reviewer == current.reviewer
+                && current.number > 0,
+            "Current PR host, repository, number, or reviewer does not match this client"
+        );
+        match client.list_open_prs_graphql() {
+            Ok((viewer, values)) => {
+                ensure!(viewer == current.reviewer, "The pinned reviewer changed");
+                let stack = Self::from_listing(client, current.number, &viewer, values)?;
+                ensure!(
+                    stack.current().matches_pr(current),
+                    "Current PR head, base, or identity changed since the session was pinned"
+                );
+                Ok(stack)
+            }
+            Err(_) => Self::discover(client, current),
+        }
+    }
+
     pub fn current(&self) -> &StackEntry {
         &self.entries[&self.current]
     }
@@ -640,14 +664,19 @@ fn check_cache_state(state: &Path) -> Result<()> {
             fs::symlink_metadata(path)?.is_dir(),
             "Stack state ancestors must be directories, not symlinks"
         );
-        check_exact_name(path)?;
     }
+    check_exact_name(state)?;
     Ok(())
 }
 
 fn check_exact_name(path: &Path) -> Result<()> {
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let exact = fs::read_dir(parent)?.try_fold(false, |found, entry| {
+        let mut entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let exact = entries.try_fold(false, |found, entry| {
             Ok::<_, std::io::Error>(found || entry?.file_name() == name)
         })?;
         ensure!(exact, "Stack state path is missing or aliased");

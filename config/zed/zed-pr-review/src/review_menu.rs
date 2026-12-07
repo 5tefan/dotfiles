@@ -14,7 +14,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 
-use crate::log_view::{Screen, plain_status};
+use crate::tui::{Screen, TuiSession, plain_status};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReviewAction {
@@ -202,7 +202,7 @@ fn choose_plain(
         .read_line(&mut line)
         .context("Cannot read the review choice; no action selected")?;
     match line.trim() {
-        "" | "q" | "\u{1b}" | "\u{3}" => Ok(None),
+        "" | "q" | "Q" | "\u{1b}" | "\u{3}" => Ok(None),
         "1" => Ok(Some(ReviewAction::Cancel)),
         "2" => {
             if pending_comments > 0 {
@@ -255,23 +255,19 @@ fn choose_terminal(
     pending_comments: usize,
     last_submitted: Option<&str>,
 ) -> Result<Option<ReviewAction>> {
-    let screen = Screen::enter().context("Cannot enter the review menu")?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut session = TuiSession::enter().context("Cannot enter the review menu")?;
     let result = run(
-        &mut terminal,
-        &screen,
+        &mut session.terminal,
+        &session.screen,
         label,
         pending_comments,
         last_submitted,
     );
-    let result = if screen.stopped.load(Ordering::Relaxed) {
+    if session.screen.stopped.load(Ordering::Relaxed) {
         Ok(None)
     } else {
         result
-    };
-    drop(terminal);
-    drop(screen);
-    result
+    }
 }
 
 fn run(
@@ -667,17 +663,19 @@ fn choose_feedback_terminal(
     summary: &str,
     choices: &[(FeedbackFinishAction, &str, &str)],
 ) -> Result<Option<FeedbackFinishAction>> {
-    let screen = Screen::enter().context("Cannot enter the feedback finish menu")?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
-    let result = run_feedback_menu(&mut terminal, &screen, label, summary, choices);
-    let result = if screen.stopped.load(Ordering::Relaxed) {
+    let mut session = TuiSession::enter().context("Cannot enter the feedback finish menu")?;
+    let result = run_feedback_menu(
+        &mut session.terminal,
+        &session.screen,
+        label,
+        summary,
+        choices,
+    );
+    if session.screen.stopped.load(Ordering::Relaxed) {
         Ok(None)
     } else {
         result
-    };
-    drop(terminal);
-    drop(screen);
-    result
+    }
 }
 
 fn run_feedback_menu(
@@ -704,11 +702,21 @@ fn run_feedback_menu(
         match event::read()? {
             Event::Resize(_, _) => dirty = true,
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if matches!(key.code, KeyCode::Char('c' | 'C'))
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
+                {
+                    return Ok(None);
+                }
+                if key.modifiers.intersects(
+                    KeyModifiers::CONTROL
+                        | KeyModifiers::ALT
+                        | KeyModifiers::SUPER
+                        | KeyModifiers::HYPER,
+                ) {
+                    continue;
+                }
                 match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => return Ok(None),
-                    KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        return Ok(None);
-                    }
                     KeyCode::Up | KeyCode::Char('k') => {
                         selected = Some(selected.map_or(choices.len() - 1, |i| {
                             (i + choices.len() - 1) % choices.len()
@@ -720,12 +728,7 @@ fn run_feedback_menu(
                     KeyCode::Enter | KeyCode::Char(' ') if key.kind == KeyEventKind::Press => {
                         return Ok(selected.map(|i| choices[i].0));
                     }
-                    KeyCode::Char(ch)
-                        if key.kind == KeyEventKind::Press
-                            && !key.modifiers.intersects(
-                                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                            ) =>
-                    {
+                    KeyCode::Char(ch) if key.kind == KeyEventKind::Press => {
                         if let Some(digit) = ch.to_digit(10) {
                             let idx = digit as usize;
                             if idx >= 1 && idx <= choices.len() {

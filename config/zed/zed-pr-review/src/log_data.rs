@@ -14,10 +14,14 @@
 //! OSC payloads and unsupported SGR attributes are discarded. Tabs use eight-column
 //! stops; CR, LF and CRLF are line breaks. IDs assume jj's Git backend (32/40 digits).
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use ratatui::style::{Color, Modifier, Style};
@@ -78,19 +82,81 @@ const METADATA: &str = r#"json({
     "divergent" => commit.divergent(),
 })"#;
 
-/// Preserve jj's graph, template, offsets and labels; insert private OSC 8 tags
-/// and hide author email, timestamp, and short Git commit hash in the viewer.
-/// Custom log templates must use jj's change-ID formatting aliases to expose links.
-/// Templates that print IDs directly cannot be mapped reliably from display text.
-pub fn load(root: &Path) -> Result<Snapshot> {
+pub(crate) struct RawLogOutput {
+    stdout: Vec<u8>,
+    nonce: String,
+    statuses: HashMap<String, ReviewStatus>,
+}
+
+impl RawLogOutput {
+    pub(crate) fn is_unchanged_from(&self, previous: &Self) -> bool {
+        if self.statuses != previous.statuses {
+            return false;
+        }
+        let a_prefix = format!("jj-log:{}:", self.nonce);
+        let b_prefix = format!("jj-log:{}:", previous.nonce);
+        split_on(&self.stdout, a_prefix.as_bytes())
+            .eq(split_on(&previous.stdout, b_prefix.as_bytes()))
+    }
+
+    pub(crate) fn to_snapshot(&self) -> Snapshot {
+        let mut snapshot = parse_with_nonce(&self.stdout, Some(&self.nonce));
+        attach_review_badges(&mut snapshot, &self.statuses);
+        snapshot
+    }
+}
+
+fn split_on<'a>(mut data: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        if needle.is_empty() {
+            done = true;
+            return Some(data);
+        }
+        if let Some(pos) = data.windows(needle.len()).position(|w| w == needle) {
+            let chunk = &data[..pos];
+            data = &data[pos + needle.len()..];
+            Some(chunk)
+        } else {
+            done = true;
+            Some(data)
+        }
+    })
+}
+
+fn next_osc_nonce() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(count);
+    h1.write_u128(nanos);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(count.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    h2.write_u128(nanos);
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+pub(crate) fn load_aliases(root: &Path) -> Result<(String, String)> {
     let original = template_alias(root, CHANGE_ALIAS)?;
     let root_format = template_alias(root, ROOT_ALIAS)?;
+    Ok((original, root_format))
+}
+
+pub(crate) fn load_with_aliases(root: &Path, aliases: &(String, String)) -> Result<RawLogOutput> {
+    let (original, root_format) = aliases;
+    let nonce = next_osc_nonce();
     // The built-in root formatter bypasses CHANGE_ALIAS. Preserve its short-ID
     // expression verbatim, rather than imposing the normal commit's offset format.
     let root_id = "format_short_change_id(root.change_id())";
     let instrumented_root = root_format.replace(root_id, "__zed_pr_log_root_change_id(root)");
     let mut command = jj(root, true);
-    command.args(["--config", &alias_config(ORIGINAL_ALIAS, &original)?]);
+    command.args(["--config", &alias_config(ORIGINAL_ALIAS, original)?]);
     for alias in HIDDEN_ALIASES {
         command.args(["--config", &alias_config(alias, r#""""#)?]);
     }
@@ -98,20 +164,31 @@ pub fn load(root: &Path) -> Result<Snapshot> {
         "--config",
         &alias_config(
             CHANGE_ALIAS,
-            &linked("commit", "__zed_pr_log_original_change_id(commit)"),
+            &linked("commit", "__zed_pr_log_original_change_id(commit)", &nonce),
         )?,
         "--config",
         &alias_config(ROOT_ALIAS, &instrumented_root)?,
         "--config",
-        &alias_config(ROOT_ID_ALIAS, &linked("root", root_id))?,
+        &alias_config(ROOT_ID_ALIAS, &linked("root", root_id, &nonce))?,
         "l",
         "--color=always",
     ]);
     let output = run(&mut command, "load jj l (the l alias must run jj log)")?;
-    let mut snapshot = parse(&output.stdout);
     let statuses = status_map(&root.join("scratch/zed-pr-review"));
-    attach_review_badges(&mut snapshot, &statuses);
-    Ok(snapshot)
+    Ok(RawLogOutput {
+        stdout: output.stdout,
+        nonce,
+        statuses,
+    })
+}
+
+/// Preserve jj's graph, template, offsets and labels; insert private OSC 8 tags
+/// and hide author email, timestamp, and short Git commit hash in the viewer.
+/// Custom log templates must use jj's change-ID formatting aliases to expose links.
+/// Templates that print IDs directly cannot be mapped reliably from display text.
+pub fn load(root: &Path) -> Result<Snapshot> {
+    let aliases = load_aliases(root)?;
+    Ok(load_with_aliases(root, &aliases)?.to_snapshot())
 }
 
 fn attach_review_badges(snapshot: &mut Snapshot, statuses: &HashMap<String, ReviewStatus>) {
@@ -335,12 +412,12 @@ fn validate_identity(revision: &Revision) -> Result<()> {
     Ok(())
 }
 
-fn linked(argument: &str, body: &str) -> String {
+fn linked(argument: &str, body: &str, nonce: &str) -> String {
     let metadata = METADATA.replace("commit.", &format!("{argument}."));
     // hyperlink() may encode a URL. Raw escapes keep the JSON byte-for-byte and
     // leave all labels on the original template intact (verified with jj 0.47.1).
     format!(
-        r#"raw_escape_sequence("\e]8;;jj-log:" ++ {metadata} ++ "\e\\") ++ {body} ++ raw_escape_sequence("\e]8;;\e\\")"#
+        r#"raw_escape_sequence("\e]8;;jj-log:{nonce}:" ++ {metadata} ++ "\e\\") ++ {body} ++ raw_escape_sequence("\e]8;;\e\\")"#
     )
 }
 
@@ -368,33 +445,23 @@ fn template_alias(root: &Path, name: &str) -> Result<String> {
     Ok(value)
 }
 
-// github's builders are private. Keep its Git-context clearing and its normal
-// workspace safety settings, without applying --ignore-working-copy to edits.
 fn jj(root: &Path, read_only: bool) -> Command {
-    let mut command = Command::new("jj");
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(name);
-        }
-    }
-    command
-        .current_dir(root)
-        .env("JJ_PAGER", "cat")
-        .env("PAGER", "cat")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(["--no-pager", "--color=never"]);
-    if read_only {
-        command.args(["--ignore-working-copy", "--at-operation=@"]);
+    let mut command = if read_only {
+        crate::jj::jj_readonly(root)
     } else {
-        command.args([
+        let mut cmd = crate::jj::jj_command(root, false);
+        cmd.args([
             "--config",
             "snapshot.auto-update-stale=false",
             "--config",
             "git.abandon-unreachable-commits=false",
         ]);
-    }
+        cmd
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     command
 }
 
@@ -415,7 +482,7 @@ fn run(command: &mut Command, action: &str) -> Result<Output> {
 }
 
 fn plain(bytes: &[u8]) -> String {
-    parse(bytes)
+    parse_with_nonce(bytes, None)
         .lines
         .iter()
         .map(|line| {
@@ -430,8 +497,11 @@ fn plain(bytes: &[u8]) -> String {
         .to_owned()
 }
 
-fn parse(bytes: &[u8]) -> Snapshot {
-    let mut terminal = LogParser::default();
+fn parse_with_nonce(bytes: &[u8], nonce: Option<&str>) -> Snapshot {
+    let mut terminal = LogParser {
+        osc_prefix: nonce.map(|n| format!("jj-log:{n}:").into_bytes()),
+        ..LogParser::default()
+    };
     vte::Parser::new().advance(&mut terminal, bytes);
     if !terminal.text.is_empty() {
         terminal.line_break();
@@ -449,6 +519,7 @@ struct LogParser {
     link_start: usize,
     links: Vec<(Range<usize>, Revision)>,
     carriage_return: bool,
+    osc_prefix: Option<Vec<u8>>,
 }
 
 impl Default for LogParser {
@@ -467,6 +538,7 @@ impl Default for LogParser {
             link_start: 0,
             links: Vec::new(),
             carriage_return: false,
+            osc_prefix: None,
         }
     }
 }
@@ -613,7 +685,8 @@ impl Perform for LogParser {
         if params.len() != 3 || params[2].len() > 1024 {
             return;
         }
-        if let Some(json) = params[2].strip_prefix(b"jj-log:")
+        if let Some(prefix) = self.osc_prefix.as_deref()
+            && let Some(json) = params[2].strip_prefix(prefix)
             && let Ok(revision) = serde_json::from_slice::<Revision>(json)
             && validate_identity(&revision).is_ok()
         {
@@ -702,9 +775,15 @@ mod tests {
         }
     }
 
+    const TEST_NONCE: &str = "0123456789abcdef";
+
+    fn parse(bytes: &[u8]) -> Snapshot {
+        parse_with_nonce(bytes, Some(TEST_NONCE))
+    }
+
     fn open(revision: &Revision) -> String {
         format!(
-            "\x1b]8;;jj-log:{}\x1b\\",
+            "\x1b]8;;jj-log:{TEST_NONCE}:{}\x1b\\",
             serde_json::json!({
                 "change_id": revision.change_id, "commit_id": revision.commit_id,
                 "immutable": revision.immutable, "current": revision.current, "divergent": revision.divergent,
@@ -808,7 +887,21 @@ mod tests {
             ),
         ];
         for json in malformed {
-            let snapshot = parse(format!("\x1b]8;;jj-log:{json}\x07id{CLOSE}").as_bytes());
+            let snapshot =
+                parse(format!("\x1b]8;;jj-log:{TEST_NONCE}:{json}\x07id{CLOSE}").as_bytes());
+            assert_eq!(text(&snapshot), ["id"]);
+            assert!(snapshot.revisions.is_empty());
+        }
+        // Forged OSC 8 payloads without the matching per-call nonce must be rejected.
+        let valid_json = serde_json::json!({
+            "change_id": revision().change_id, "commit_id": revision().commit_id,
+            "immutable": false, "current": true, "divergent": false,
+        });
+        for forged in [
+            format!("\x1b]8;;jj-log:{valid_json}\x1b\\id{CLOSE}"),
+            format!("\x1b]8;;jj-log:wrongnonce:{valid_json}\x1b\\id{CLOSE}"),
+        ] {
+            let snapshot = parse(forged.as_bytes());
             assert_eq!(text(&snapshot), ["id"]);
             assert!(snapshot.revisions.is_empty());
         }

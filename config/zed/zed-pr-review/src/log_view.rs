@@ -6,19 +6,13 @@ use std::io::{self, Stdout};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use crossterm::cursor::Show;
 use crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    MouseButton, MouseEventKind,
-};
-use crossterm::execute;
-use crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -26,13 +20,13 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Text};
 use ratatui::widgets::Paragraph;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use unicode_width::UnicodeWidthStr;
 
 use crate::ci_status::{self, CiBadge, CiRequest};
 use crate::feedback::{self, ThreadBadgeRequest};
 use crate::log_data::{self, Revision, RevisionSpan, Snapshot};
 use crate::model::PrLink;
+use crate::tui::{Screen, plain_status};
 
 const REFRESH: Duration = Duration::from_millis(500);
 
@@ -54,6 +48,7 @@ struct View {
     snapshot: Option<Snapshot>,
     ci_pr_links: HashMap<String, PrLink>,
     pr_link_spans: Vec<PrLinkSpan>,
+    max_base_width: usize,
     top: usize,
     left: usize,
     height: usize,
@@ -87,18 +82,30 @@ impl View {
             // Anchor within the preceding revision, even with a long description.
             // Match repeated ID occurrences in order, rather than jumping to the
             // first occurrence. A following revision is a fallback for graph edges.
+            let mut after_by_change: HashMap<&str, Vec<&RevisionSpan>> = HashMap::new();
+            for span in &snapshot.revisions {
+                after_by_change
+                    .entry(span.revision.change_id.as_str())
+                    .or_default()
+                    .push(span);
+            }
+            let mut seen_before: HashMap<&str, Vec<&RevisionSpan>> = HashMap::new();
             let anchor = old
                 .revisions
                 .iter()
-                .enumerate()
-                .filter_map(|(index, before)| {
-                    let occurrence = old.revisions[..index]
+                .filter_map(|before| {
+                    let bucket = seen_before
+                        .entry(before.revision.change_id.as_str())
+                        .or_default();
+                    let occurrence = bucket
                         .iter()
                         .filter(|span| same_change(&before.revision, &span.revision))
                         .count();
-                    snapshot
-                        .revisions
+                    bucket.push(before);
+                    after_by_change
+                        .get(before.revision.change_id.as_str())?
                         .iter()
+                        .copied()
                         .filter(|after| same_change(&before.revision, &after.revision))
                         .nth(occurrence)
                         .map(|after| (before, after))
@@ -117,6 +124,7 @@ impl View {
                 .find(|span| same_change(selected, &span.revision))
                 .map(|span| span.revision.clone())
         });
+        self.max_base_width = snapshot.lines.iter().map(Line::width).max().unwrap_or(0);
         self.snapshot = Some(snapshot);
         self.rebuild_pr_link_spans();
         self.clamp();
@@ -182,14 +190,13 @@ impl View {
             self.top = self
                 .top
                 .min(snapshot.lines.len().saturating_sub(self.height));
-            let base_width = snapshot.lines.iter().map(Line::width).max().unwrap_or(0);
             let pr_width = self
                 .pr_link_spans
                 .iter()
                 .map(|span| span.columns.end)
                 .max()
                 .unwrap_or(0);
-            let width = base_width.max(pr_width);
+            let width = self.max_base_width.max(pr_width);
             self.left = self.left.min(width.saturating_sub(self.width));
         }
     }
@@ -217,15 +224,20 @@ impl View {
         self.reveal_when_sized = self.height == 0;
         if let Some(span) = self.current().cloned() {
             self.reveal(span.row);
-            let text: String = self.snapshot.as_ref().unwrap().lines[span.row]
-                .spans
-                .iter()
-                .map(|part| part.content.as_ref())
-                .collect();
-            let node_column = text
-                .find('@')
-                .map(|index| text[..index].width())
-                .filter(|column| *column < span.columns.start)
+            let node_column = self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.lines.get(span.row))
+                .and_then(|line| {
+                    let text: String = line
+                        .spans
+                        .iter()
+                        .map(|part| part.content.as_ref())
+                        .collect();
+                    text.find('@')
+                        .map(|index| text[..index].width())
+                        .filter(|column| *column < span.columns.start)
+                })
                 .unwrap_or(span.columns.start);
             // Show both the graph node and ID if they fit; in a very narrow
             // viewport, prioritize the @ node instead of the end of the ID.
@@ -242,12 +254,15 @@ impl View {
         if snapshot.revisions.is_empty() {
             return;
         }
+        let mut seen: HashMap<&str, Vec<&Revision>> = HashMap::new();
         let mut revisions: Vec<&RevisionSpan> = Vec::new();
         for span in &snapshot.revisions {
-            if !revisions
+            let bucket = seen.entry(span.revision.change_id.as_str()).or_default();
+            if !bucket
                 .iter()
-                .any(|previous| same_change(&previous.revision, &span.revision))
+                .any(|previous| same_change(previous, &span.revision))
             {
+                bucket.push(&span.revision);
                 revisions.push(span);
             }
         }
@@ -317,6 +332,7 @@ enum Job {
 
 enum Reply {
     Loaded(Result<Snapshot>),
+    Unchanged,
     Edited(Result<String>),
 }
 
@@ -329,10 +345,58 @@ fn worker(root: &Path) -> Result<(mpsc::Sender<Job>, mpsc::Receiver<Reply>)> {
     std::thread::Builder::new()
         .name("jj-log".into())
         .spawn(move || {
+            let mut cached_aliases: Option<(String, String)> = None;
+            let mut last_raw: Option<log_data::RawLogOutput> = None;
             while let Ok(job) = jobs.recv() {
                 let reply = match job {
-                    Job::Load => Reply::Loaded(log_data::load(&root)),
-                    Job::Edit(target) => Reply::Edited(log_data::edit(&root, &target)),
+                    Job::Load => {
+                        let raw_result = (|| -> Result<log_data::RawLogOutput> {
+                            let had_cached = cached_aliases.is_some();
+                            if cached_aliases.is_none() {
+                                cached_aliases = Some(log_data::load_aliases(&root)?);
+                            }
+                            match log_data::load_with_aliases(
+                                &root,
+                                cached_aliases.as_ref().unwrap(),
+                            ) {
+                                Ok(raw) => Ok(raw),
+                                Err(err) if had_cached => {
+                                    // Refresh cached aliases once in case jj config changed.
+                                    cached_aliases = None;
+                                    let fresh = log_data::load_aliases(&root).map_err(|_| err)?;
+                                    let raw = log_data::load_with_aliases(&root, &fresh)?;
+                                    cached_aliases = Some(fresh);
+                                    Ok(raw)
+                                }
+                                Err(err) => {
+                                    cached_aliases = None;
+                                    Err(err)
+                                }
+                            }
+                        })();
+                        match raw_result {
+                            Ok(raw) => {
+                                if last_raw
+                                    .as_ref()
+                                    .is_some_and(|prev| raw.is_unchanged_from(prev))
+                                {
+                                    Reply::Unchanged
+                                } else {
+                                    let snapshot = raw.to_snapshot();
+                                    last_raw = Some(raw);
+                                    Reply::Loaded(Ok(snapshot))
+                                }
+                            }
+                            Err(err) => {
+                                last_raw = None;
+                                Reply::Loaded(Err(err))
+                            }
+                        }
+                    }
+                    Job::Edit(target) => {
+                        last_raw = None;
+                        Reply::Edited(log_data::edit(&root, &target))
+                    }
                 };
                 if results.send(reply).is_err() {
                     break;
@@ -340,69 +404,6 @@ fn worker(root: &Path) -> Result<(mpsc::Sender<Job>, mpsc::Receiver<Reply>)> {
             }
         })?;
     Ok((requests, replies))
-}
-
-pub(crate) struct Screen {
-    pub(crate) stopped: Arc<AtomicBool>,
-    signals: Vec<signal_hook::SigId>,
-    default_signals: Arc<AtomicBool>,
-}
-
-impl Screen {
-    pub(crate) fn enter() -> Result<Self> {
-        // Unregistering callbacks does not restore default signal handling. Keep
-        // these callbacks for the process lifetime, enabled outside a Screen.
-        // Install them while enabled so partial setup cannot swallow signals.
-        static DEFAULT_SIGNALS: OnceLock<io::Result<Arc<AtomicBool>>> = OnceLock::new();
-        let default_signals = match DEFAULT_SIGNALS.get_or_init(|| {
-            let enabled = Arc::new(AtomicBool::new(true));
-            for signal in [SIGINT, SIGTERM, SIGHUP] {
-                signal_hook::flag::register_conditional_default(signal, enabled.clone())?;
-            }
-            Ok(enabled)
-        }) {
-            Ok(enabled) => enabled.clone(),
-            Err(error) => bail!("Cannot install default signal handlers: {error}"),
-        };
-        let mut screen = Self {
-            stopped: Arc::new(AtomicBool::new(false)),
-            signals: Vec::new(),
-            default_signals,
-        };
-        for signal in [SIGINT, SIGTERM, SIGHUP] {
-            screen
-                .signals
-                .push(signal_hook::flag::register(signal, screen.stopped.clone())?);
-        }
-        screen.default_signals.store(false, Ordering::SeqCst);
-        enable_raw_mode()?;
-        execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
-        Ok(screen)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        let _ = execute!(
-            io::stdout(),
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
-        let _ = disable_raw_mode();
-        self.default_signals.store(true, Ordering::SeqCst);
-        for signal in self.signals.drain(..) {
-            signal_hook::low_level::unregister(signal);
-        }
-    }
-}
-
-pub(crate) fn plain_status(value: &str) -> String {
-    value
-        .chars()
-        .take(500)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
 }
 
 fn draw(
@@ -514,17 +515,27 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
         cmd.args(["/C", "start", "", url]);
         cmd
     };
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .context("Failed to launch browser opener")?;
-    let _ = std::thread::Builder::new()
+    let child = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
+    let child_for_thread = std::sync::Arc::clone(&child);
+    if std::thread::Builder::new()
         .name("open-url".into())
         .spawn(move || {
-            let _ = child.wait();
-        });
+            if let Some(mut c) = child_for_thread.lock().ok().and_then(|mut g| g.take()) {
+                let _ = c.wait();
+            }
+        })
+        .is_err()
+        && let Some(mut c) = child.lock().ok().and_then(|mut g| g.take())
+    {
+        // Thread spawn failed; reap synchronously so the child does not become a zombie.
+        let _ = c.wait();
+    }
     Ok(())
 }
 
@@ -545,6 +556,8 @@ pub fn run(root: &Path) -> Result<()> {
     let mut busy = false;
     let mut editing = false;
     let mut quit = false;
+    let mut force_quit_enabled = false;
+    let mut last_sent_commits: Option<Vec<String>> = None;
     let mut next_refresh = Instant::now();
     let mut status = String::from("Loading jj l…");
     let mut read_failed = false;
@@ -612,6 +625,11 @@ pub fn run(root: &Path) -> Result<()> {
                 None
             }
             Ok(Reply::Loaded(result)) => Some(result),
+            Ok(Reply::Unchanged) => {
+                busy = false;
+                next_refresh = Instant::now() + REFRESH;
+                None
+            }
             Err(mpsc::TryRecvError::Empty) => None,
             Err(mpsc::TryRecvError::Disconnected) => {
                 bail!("The jj log worker stopped unexpectedly")
@@ -628,11 +646,16 @@ pub fn run(root: &Path) -> Result<()> {
                             .iter()
                             .map(|s| s.revision.commit_id.clone())
                             .collect();
-                        if let Some(ci) = ci_worker.as_ref() {
-                            let _ = ci.requests.send(CiRequest::UpdateCommits(commits.clone()));
-                        }
-                        if let Some(tb) = thread_worker.as_ref() {
-                            let _ = tb.requests.send(ThreadBadgeRequest::UpdateCommits(commits));
+                        if last_sent_commits.as_ref() != Some(&commits) {
+                            if let Some(ci) = ci_worker.as_ref() {
+                                let _ = ci.requests.send(CiRequest::UpdateCommits(commits.clone()));
+                            }
+                            if let Some(tb) = thread_worker.as_ref() {
+                                let _ = tb
+                                    .requests
+                                    .send(ThreadBadgeRequest::UpdateCommits(commits.clone()));
+                            }
+                            last_sent_commits = Some(commits);
                         }
                     }
                     view.apply(snapshot);
@@ -655,6 +678,12 @@ pub fn run(root: &Path) -> Result<()> {
         }
         if screen.stopped.load(Ordering::Relaxed) {
             quit = true;
+            if editing && !force_quit_enabled {
+                screen.allow_force_quit_signal();
+                force_quit_enabled = true;
+                status = "Waiting for jj edit… Press Ctrl-C again to force quit.".into();
+                dirty = true;
+            }
         }
         if quit && !editing {
             break;

@@ -7,7 +7,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::feedback_view::highlight_code_line;
+use crate::highlight::{highlight_code_line, sanitize_ansi, sanitize_inline};
 
 #[derive(Clone, Copy)]
 enum ListKind {
@@ -37,7 +37,7 @@ pub(crate) fn render_markdown(
     base_style: Style,
     default_code_ext: Option<&str>,
 ) -> Vec<Line<'static>> {
-    let cleaned = sanitize_input(input);
+    let cleaned = sanitize_ansi(input);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(&cleaned, options);
@@ -51,7 +51,6 @@ pub(crate) fn render_markdown(
         style_stack: vec![base_style],
         quote_depth: 0,
         list_stack: Vec::new(),
-        pending_list_indent: 0,
         pending_list_marker: None,
         code_block: None,
         link_stack: Vec::new(),
@@ -76,7 +75,6 @@ struct Renderer {
     style_stack: Vec<Style>,
     quote_depth: usize,
     list_stack: Vec<ListKind>,
-    pending_list_indent: usize,
     pending_list_marker: Option<Span<'static>>,
     code_block: Option<CodeBlockState>,
     link_stack: Vec<LinkState>,
@@ -92,12 +90,20 @@ impl Renderer {
     }
 
     fn make_prefix(&self) -> Vec<Span<'static>> {
-        let mut spans = Vec::with_capacity(self.quote_depth + 1);
+        let list_spaces = if self.pending_list_marker.is_some() {
+            self.list_stack.len().saturating_sub(1) * 2
+        } else {
+            self.list_stack.len() * 2
+        };
+        let mut spans = Vec::with_capacity(self.quote_depth + 2);
         if !self.indent.is_empty() {
             spans.push(Span::raw(self.indent.clone()));
         }
         for _ in 0..self.quote_depth {
             spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
+        }
+        if list_spaces > 0 {
+            spans.push(Span::raw(" ".repeat(list_spaces)));
         }
         spans
     }
@@ -120,12 +126,7 @@ impl Renderer {
         self.emit_blank_separator_if_needed();
         self.current_spans = self.make_prefix();
         if let Some(marker) = self.pending_list_marker.take() {
-            if self.pending_list_indent > 0 {
-                self.current_spans
-                    .push(Span::raw(" ".repeat(self.pending_list_indent)));
-            }
             self.current_spans.push(marker);
-            self.pending_list_indent = 0;
         }
     }
 
@@ -313,7 +314,6 @@ impl Renderer {
                         Span::styled(bullet, marker_style)
                     }
                 };
-                self.pending_list_indent = depth * 2;
                 self.pending_list_marker = Some(marker);
             }
             Tag::Emphasis => {
@@ -403,7 +403,6 @@ impl Renderer {
             TagEnd::Item => {
                 self.flush_line();
                 self.pending_list_marker = None;
-                self.pending_list_indent = 0;
             }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.style_stack.pop();
@@ -508,59 +507,6 @@ impl Renderer {
         self.flush_line();
         self.lines
     }
-}
-
-/// Strip terminal escape sequences and control characters from the full Markdown input
-/// before parsing (preserving newlines and tabs for Markdown structure).
-fn sanitize_input(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else if c == '\n' || c == '\r' || c == '\t' || !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
-}
-
-/// Normalize inline text for terminal display without truncating long paragraphs.
-fn sanitize_inline(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c == '\t' {
-            out.push_str("    ");
-        } else if !c.is_control() {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn lang_to_ext<'a>(lang: &'a str, default_ext: Option<&'a str>) -> &'a str {
@@ -732,5 +678,21 @@ mod tests {
         let md = format!("\x1b[31m{long}\x1b[0m");
         let lines = render_markdown(&md, "", Style::default(), None);
         assert_eq!(line_text(&lines[0]), long);
+    }
+
+    #[test]
+    fn indents_list_continuation_lines_with_hanging_indent() {
+        let md = "- first line\n  second line\n  - nested line\n    nested continuation";
+        let lines = render_markdown(md, "  ", Style::default(), None);
+        let texts: Vec<String> = lines.iter().map(line_text).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "  • first line",
+                "    second line",
+                "    ◦ nested line",
+                "      nested continuation",
+            ]
+        );
     }
 }

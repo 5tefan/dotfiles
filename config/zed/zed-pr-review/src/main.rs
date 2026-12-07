@@ -11,18 +11,18 @@ use zed_pr_review::feedback_view::{self, ReviewContext};
 use zed_pr_review::github::{
     Client, checkout_sha, parse_pr_number, workspace_git_dir, workspace_root,
 };
-use zed_pr_review::message::{comment_template, review_summary, review_template};
+use zed_pr_review::message::{comment_template, review_summary, trim_blank_edges};
 use zed_pr_review::model::{Comment, PullRequest};
 use zed_pr_review::push::{self, PushOptions};
 use zed_pr_review::ready;
 use zed_pr_review::review_menu::{self, FeedbackFinishAction, ReviewAction};
 use zed_pr_review::review_stack::{self, ReviewEntry};
-use zed_pr_review::selection::{
-    Selection, make_comment, make_comment_from_lines, repo_path, validate_comment,
-};
+use zed_pr_review::selection::{Selection, make_comment, make_comment_from_lines, repo_path};
 use zed_pr_review::store::{
-    Attempt, Draft, Receipt, Store, default_directory, draft_key, prepare_directory,
+    Draft, Store, check_incoming_head, default_directory, draft_key, load_draft_readonly,
+    prepare_directory,
 };
+use zed_pr_review::submit::{self, SubmitOptions};
 
 #[derive(Parser)]
 #[command(
@@ -294,140 +294,31 @@ fn main() {
     }
 }
 
-fn run(cli: Cli) -> Result<()> {
-    let directory = context_directory(&cli);
+struct DraftContext {
+    client: Client,
+    current: PullRequest,
+    store: Store,
+    draft: Draft,
+    active_review: Option<ReviewEntry>,
+    _workspace_lock: Option<Store>,
+}
 
-    if let Action::Comment {
-        path,
-        start_line,
-        line,
-        body,
-        body_file,
-        agent,
-    } = &cli.command
-    {
-        let explicit_mode = path.is_some()
-            || start_line.is_some()
-            || line.is_some()
-            || body.is_some()
-            || body_file.is_some();
-        if explicit_mode {
-            return comment_explicit(
-                &cli,
-                &directory,
-                path.as_deref(),
-                *start_line,
-                *line,
-                body.as_deref(),
-                body_file.as_deref(),
-                *agent,
-            );
-        }
-        let selection = Selection::from_env().context(
-            "Select one continuous, nonblank RIGHT-side excerpt in Zed; deleted-side and multiple selections are not supported",
-        )?;
-        return comment_local(&cli, &directory, selection, *agent);
-    }
-    if let Action::ReviewInfo { json } = &cli.command {
-        return review_info(&cli, &directory, *json);
-    }
-    if let Action::Diff { file } = &cli.command {
-        return diff_local(&cli, &directory, file.as_deref());
-    }
-    if matches!(cli.command, Action::Finish | Action::Cancel { .. }) {
-        return finish_review(&cli, &directory);
-    }
-    if matches!(cli.command, Action::Feedback { .. }) {
-        return run_feedback(&cli, &directory);
-    }
-    if matches!(cli.command, Action::Stack { .. } | Action::Sb | Action::Sf) {
-        ensure!(
-            cli.draft_dir.is_none(),
-            "--draft-dir cannot be used with stack navigation"
-        );
-        let root = workspace_root(&directory)?;
-        return navigate_local(&root, &cli.command);
-    }
-    if matches!(cli.command, Action::Open) {
-        ensure!(
-            cli.draft_dir.is_none(),
-            "--draft-dir cannot be used with open"
-        );
-        return open_pr(&cli, &directory);
-    }
-    if matches!(cli.command, Action::Close) {
-        ensure!(
-            cli.draft_dir.is_none(),
-            "--draft-dir cannot be used with close"
-        );
-        let root = workspace_root(&directory)?;
-        let state = chosen_state(&cli, &root)?;
-        let git_dir = workspace_git_dir(&root)?;
-        let state = prepare_directory(&root, &git_dir, &state, None)?;
-        let _workspace = Store::at(&state.join("workspace"))?;
-        return review_stack::close_stack(&root, &state);
-    }
-    if let Action::Ready { reviewer } = &cli.command {
-        ensure!(
-            cli.draft_dir.is_none(),
-            "--draft-dir cannot be used with ready; check out the PR head or an empty child"
-        );
-        let reviewer = ready::requested_reviewer(reviewer.as_deref())?;
-        let root = workspace_root(&directory)?;
-        let head_sha = checkout_sha(&root)?;
-        println!("Captured jj @: {head_sha}");
-        let (client, pr) =
-            Client::discover_at(&root, cli.pr.as_deref(), cli.repo.as_deref(), &head_sha)?;
-        println!("{} — {}", pr.url, printable(&pr.title));
-        return ready::run(&client, &pr, reviewer.as_deref());
-    }
-    if let Action::Push {
-        revset,
-        dry_run,
-        json,
-        update_title,
-        open,
-        force_new_pr,
-        ready,
-        allow_empty_description,
-    } = &cli.command
-    {
-        ensure!(
-            cli.draft_dir.is_none(),
-            "--draft-dir cannot be used with push"
-        );
-        ensure!(cli.pr.is_none(), "--pr cannot be used with push");
-        let client = Client::for_workspace(&directory, cli.repo.as_deref())?;
-        let opts = PushOptions {
-            revset: revset.clone(),
-            dry_run: *dry_run,
-            json: *json,
-            update_title: *update_title,
-            open: *open,
-            force_new_pr: *force_new_pr,
-            ready: *ready,
-            allow_empty_description: *allow_empty_description,
-        };
-        push::run(&client, &opts)?;
-        return Ok(());
-    }
-
-    let list_json = matches!(cli.command, Action::List { json: true });
+fn open_draft_context(
+    cli: &Cli,
+    directory: &Path,
+    allow_draft_dir: bool,
+    prefer_active_review: bool,
+    release_workspace_on_review: bool,
+    print_header: bool,
+) -> Result<DraftContext> {
     let mut workspace_lock = None;
     let mut active_review: Option<ReviewEntry> = None;
-    let (client, current, store, mut draft) = if let Some(path) = &cli.draft_dir {
+    let (client, current, store, draft) = if let Some(path) = &cli.draft_dir {
         ensure!(
-            matches!(
-                cli.command,
-                Action::List { .. }
-                    | Action::Edit { .. }
-                    | Action::Remove { .. }
-                    | Action::Discard { .. }
-                    | Action::Recover { .. }
-            ),
+            allow_draft_dir,
             "--draft-dir is only for list, edit, remove, discard, and recover"
         );
-        let store = Store::at(path)?;
+        let store = Store::open_existing(path)?;
         let draft = store.load()?.context("No draft.json in that directory")?;
         let pr = draft.pr.clone();
         // Recovery only uses explicit GitHub API endpoints, not local Git objects.
@@ -440,19 +331,13 @@ fn run(cli: Cli) -> Result<()> {
         };
         (client, pr, store, draft)
     } else {
-        let root = workspace_root(&directory)?;
-        let requested_state = chosen_state(&cli, &root)?;
+        let root = workspace_root(directory)?;
+        let requested_state = chosen_state(cli, &root)?;
         let git_dir = workspace_git_dir(&root)?;
         let state_dir = prepare_directory(&root, &git_dir, &requested_state, None)?;
         workspace_lock = Some(Store::at(&state_dir.join("workspace"))?);
-        let (client, current, review_entry) = if matches!(
-            cli.command,
-            Action::List { .. }
-                | Action::Edit { .. }
-                | Action::Remove { .. }
-                | Action::Discard { .. }
-        ) && let Some(entry) =
-            resolve_active_review_entry(&cli, &root, &state_dir)?
+        let (client, current, review_entry) = if prefer_active_review
+            && let Some(entry) = resolve_active_review_entry(cli, &root, &state_dir)?
         {
             let client = Client {
                 root: root.clone(),
@@ -465,142 +350,254 @@ fn run(cli: Cli) -> Result<()> {
             let pr = entry.pr.clone();
             (client, pr, Some(entry))
         } else {
-            discover_current(&cli, &root, &state_dir)?
+            discover_current(cli, &root, &state_dir)?
         };
         active_review = review_entry;
-        prepare_directory(&root, &git_dir, &state_dir, Some(&current.head_sha))?;
+        if state_dir == root.canonicalize()?.join("scratch/zed-pr-review") {
+            check_incoming_head(&root, &git_dir, &current.head_sha)?;
+        }
         let store = Store::open(&state_dir, &current)?;
-        if active_review.is_some()
-            && matches!(
-                cli.command,
-                Action::SubmitComment | Action::Approve | Action::RequestChanges
-            )
-        {
+        if active_review.is_some() && release_workspace_on_review {
             workspace_lock.take();
         }
         let draft = store.load()?.unwrap_or_else(|| Draft::new(current.clone()));
         (client, current, store, draft)
     };
-    if !list_json {
+    if print_header {
         println!("{} — {}", current.url, printable(&current.title));
         println!("Draft: {}", store.directory.display());
     }
-    match cli.command {
-        Action::Open
-        | Action::Close
-        | Action::Comment { .. }
-        | Action::ReviewInfo { .. }
-        | Action::Diff { .. }
-        | Action::Ready { .. }
-        | Action::Push { .. }
-        | Action::Stack { .. }
-        | Action::Sb
-        | Action::Sf
-        | Action::Finish
-        | Action::Cancel { .. }
-        | Action::Feedback { .. } => {
-            unreachable!("handled before opening a draft")
+    Ok(DraftContext {
+        client,
+        current,
+        store,
+        draft,
+        active_review,
+        _workspace_lock: workspace_lock,
+    })
+}
+
+fn run_submit_action(cli: &Cli, directory: &Path, event: &str) -> Result<()> {
+    let mut ctx = open_draft_context(cli, directory, false, false, true, true)?;
+    let options = SubmitOptions {
+        current: &ctx.current,
+        review_entry: ctx.active_review.as_ref(),
+        event,
+        prompt_for_message: true,
+    };
+    submit::submit(
+        &ctx.client,
+        &ctx.store,
+        &mut ctx.draft,
+        &options,
+        |store, initial, kind| edit_message(store, cli.editor.as_deref(), initial, kind),
+    )
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let directory = context_directory(&cli);
+
+    match &cli.command {
+        Action::Comment {
+            path,
+            start_line,
+            line,
+            body,
+            body_file,
+            agent,
+        } => {
+            let explicit_mode = path.is_some()
+                || start_line.is_some()
+                || line.is_some()
+                || body.is_some()
+                || body_file.is_some();
+            if explicit_mode {
+                comment_explicit(
+                    &cli,
+                    &directory,
+                    path.as_deref(),
+                    *start_line,
+                    *line,
+                    body.as_deref(),
+                    body_file.as_deref(),
+                    *agent,
+                )
+            } else {
+                let selection = Selection::from_env().context(
+                    "Select one continuous, nonblank RIGHT-side excerpt in Zed; deleted-side and multiple selections are not supported",
+                )?;
+                comment_local(&cli, &directory, selection, *agent)
+            }
         }
-        Action::SubmitComment => submit(
-            &client,
-            &store,
-            &mut draft,
-            &current,
-            active_review.as_ref(),
-            "COMMENT",
-            true,
-            cli.editor.as_deref(),
-        )?,
-        Action::Approve => submit(
-            &client,
-            &store,
-            &mut draft,
-            &current,
-            active_review.as_ref(),
-            "APPROVE",
-            true,
-            cli.editor.as_deref(),
-        )?,
-        Action::RequestChanges => submit(
-            &client,
-            &store,
-            &mut draft,
-            &current,
-            active_review.as_ref(),
-            "REQUEST_CHANGES",
-            true,
-            cli.editor.as_deref(),
-        )?,
-        Action::List { json } => list(&draft, &store.directory, json)?,
+        Action::ReviewInfo { json } => review_info(&cli, &directory, *json),
+        Action::Diff { file } => diff_local(&cli, &directory, file.as_deref()),
+        Action::Finish | Action::Cancel { .. } => finish_review(&cli, &directory),
+        Action::Feedback { .. } => run_feedback(&cli, &directory),
+        Action::Stack { .. } | Action::Sb | Action::Sf => {
+            ensure!(
+                cli.draft_dir.is_none(),
+                "--draft-dir cannot be used with stack navigation"
+            );
+            let root = workspace_root(&directory)?;
+            navigate_local(&cli, &root)
+        }
+        Action::Open => {
+            ensure!(
+                cli.draft_dir.is_none(),
+                "--draft-dir cannot be used with open"
+            );
+            open_pr(&cli, &directory)
+        }
+        Action::Close => {
+            ensure!(
+                cli.draft_dir.is_none(),
+                "--draft-dir cannot be used with close"
+            );
+            let root = workspace_root(&directory)?;
+            let state = chosen_state(&cli, &root)?;
+            let git_dir = workspace_git_dir(&root)?;
+            let state = prepare_directory(&root, &git_dir, &state, None)?;
+            let _workspace = Store::at(&state.join("workspace"))?;
+            review_stack::close_stack(&root, &state)
+        }
+        Action::Ready { reviewer } => {
+            ensure!(
+                cli.draft_dir.is_none(),
+                "--draft-dir cannot be used with ready; check out the PR head or an empty child"
+            );
+            let reviewer = ready::requested_reviewer(reviewer.as_deref())?;
+            let root = workspace_root(&directory)?;
+            let head_sha = checkout_sha(&root)?;
+            println!("Captured jj @: {head_sha}");
+            let (client, pr) =
+                Client::discover_at(&root, cli.pr.as_deref(), cli.repo.as_deref(), &head_sha)?;
+            println!("{} — {}", pr.url, printable(&pr.title));
+            ready::run(&client, &pr, reviewer.as_deref())
+        }
+        Action::Push {
+            revset,
+            dry_run,
+            json,
+            update_title,
+            open,
+            force_new_pr,
+            ready,
+            allow_empty_description,
+        } => {
+            ensure!(
+                cli.draft_dir.is_none(),
+                "--draft-dir cannot be used with push"
+            );
+            ensure!(cli.pr.is_none(), "--pr cannot be used with push");
+            let client = Client::for_workspace(&directory, cli.repo.as_deref())?;
+            let _workspace = if !dry_run {
+                let requested_state = chosen_state(&cli, &client.root)?;
+                let state_dir =
+                    prepare_directory(&client.root, &client.git_dir, &requested_state, None)?;
+                Some(Store::at(&state_dir.join("workspace"))?)
+            } else {
+                None
+            };
+            let opts = PushOptions {
+                revset: revset.clone(),
+                dry_run: *dry_run,
+                json: *json,
+                update_title: *update_title,
+                open: *open,
+                force_new_pr: *force_new_pr,
+                ready: *ready,
+                allow_empty_description: *allow_empty_description,
+            };
+            push::run(&client, &opts)?;
+            Ok(())
+        }
+        Action::SubmitComment => run_submit_action(&cli, &directory, "COMMENT"),
+        Action::Approve => run_submit_action(&cli, &directory, "APPROVE"),
+        Action::RequestChanges => run_submit_action(&cli, &directory, "REQUEST_CHANGES"),
+        Action::List { json } => {
+            let ctx = open_draft_context(&cli, &directory, true, true, false, !*json)?;
+            list(&ctx.draft, &ctx.store.directory, *json)
+        }
         Action::Edit {
             index,
             body,
             body_file,
             agent,
         } => {
-            draft.editable()?;
+            let mut ctx = open_draft_context(&cli, &directory, true, true, false, true)?;
+            ctx.draft.editable()?;
             ensure!(
-                draft.submitted.is_none(),
+                ctx.draft.submitted.is_none(),
                 "No pending comments; the previous review was already submitted"
             );
-            let offset = comment_index(index, &draft.comments)?;
+            let offset = comment_index(*index, &ctx.draft.comments)?;
             if body.is_some() || body_file.is_some() {
                 let raw = read_body_input(body.as_deref(), body_file.as_deref())?
                     .context("Missing replacement comment body")?;
                 let trimmed = trim_blank_edges(&raw);
                 ensure!(!trimmed.is_empty(), "Comment body must not be blank");
-                draft.comments[offset].body = trimmed;
-                draft.comments[offset].agent |= agent;
-                store.save(&draft)?;
+                ctx.draft.comments[offset].body = trimmed;
+                ctx.draft.comments[offset].agent |= *agent;
+                ctx.store.save(&ctx.draft)?;
                 println!("Updated comment {index} locally.");
             } else {
                 let edited = edit_message(
-                    &store,
+                    &ctx.store,
                     cli.editor.as_deref(),
-                    &draft.comments[offset].body,
+                    &ctx.draft.comments[offset].body,
                     "comment",
                 )?;
-                if edited.trim().is_empty() {
+                let trimmed = trim_blank_edges(&edited);
+                if trimmed.is_empty() {
                     println!("Blank comment: edit cancelled. Original comment kept.");
                 } else {
-                    draft.comments[offset].body = edited.trim().to_owned();
-                    draft.comments[offset].agent |= agent;
-                    store.save(&draft)?;
+                    ctx.draft.comments[offset].body = trimmed;
+                    ctx.draft.comments[offset].agent |= *agent;
+                    ctx.store.save(&ctx.draft)?;
                     println!("Updated comment {index} locally.");
                 }
             }
+            Ok(())
         }
         Action::Remove { index } => {
-            draft.editable()?;
+            let mut ctx = open_draft_context(&cli, &directory, true, true, false, true)?;
+            ctx.draft.editable()?;
             ensure!(
-                draft.submitted.is_none(),
+                ctx.draft.submitted.is_none(),
                 "No pending comments; the previous review was already submitted"
             );
-            let offset = comment_index(index, &draft.comments)?;
-            draft.comments.remove(offset);
-            store.save(&draft)?;
-            println!("Removed comment {index}. {} remain.", draft.comments.len());
+            let offset = comment_index(*index, &ctx.draft.comments)?;
+            ctx.draft.comments.remove(offset);
+            ctx.store.save(&ctx.draft)?;
+            println!(
+                "Removed comment {index}. {} remain.",
+                ctx.draft.comments.len()
+            );
+            Ok(())
         }
         Action::Discard { yes } => {
+            let ctx = open_draft_context(&cli, &directory, true, true, false, true)?;
             ensure!(
-                draft.attempt.is_none(),
+                ctx.draft.attempt.is_none(),
                 "Submission outcome is uncertain. Run recover before discarding"
             );
-            if !yes && !confirm("Archive and clear this local draft? Type yes to continue: ")? {
+            if !*yes && !confirm("Archive and clear this local draft? Type yes to continue: ")? {
                 println!("Cancelled. Draft kept.");
                 return Ok(());
             }
-            let archive = store.archive(&draft)?;
-            store.clear()?;
+            let archive = ctx.store.archive(&ctx.draft)?;
+            ctx.store.clear()?;
             println!(
                 "Draft cleared; backup at {}. No GitHub review was changed.",
                 archive.display()
             );
+            Ok(())
         }
-        Action::Recover { retry } => recover(&client, &store, &mut draft, retry)?,
+        Action::Recover { retry } => {
+            let mut ctx = open_draft_context(&cli, &directory, true, false, false, true)?;
+            submit::recover(&ctx.client, &ctx.store, &mut ctx.draft, *retry, confirm)
+        }
     }
-    drop(workspace_lock);
-    Ok(())
 }
 
 fn discover_current(
@@ -646,19 +643,6 @@ fn resolve_active_review_entry(
         return review_stack::load_entry(state, number);
     }
     Ok(review_stack::current_review(root, state)?.map(|(entry, _)| entry))
-}
-
-fn trim_blank_edges(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let Some(first) = lines.iter().position(|line| !line.trim().is_empty()) else {
-        return String::new();
-    };
-    let last = lines
-        .iter()
-        .rposition(|line| !line.trim().is_empty())
-        .unwrap_or(first);
-    lines[first..=last].join("\n")
 }
 
 fn read_body_input(body: Option<&str>, body_file: Option<&Path>) -> Result<Option<String>> {
@@ -762,20 +746,21 @@ fn comment_explicit(
         agent,
     )?;
 
-    let rendered = comment.api_value()["body"].clone();
-    if draft.comments.iter().any(|existing| {
-        existing.path == comment.path
+    let rendered = comment.api_value()?["body"].clone();
+    for existing in &draft.comments {
+        if existing.path == comment.path
             && existing.start_line == comment.start_line
             && existing.line == comment.line
-            && existing.api_value()["body"] == rendered
-    }) {
-        bail!(
-            "Duplicate comment already exists on PR #{} at {}:{}–{}",
-            entry.pr.number,
-            comment.path,
-            comment.start_line,
-            comment.line
-        );
+            && existing.api_value()?["body"] == rendered
+        {
+            bail!(
+                "Duplicate comment already exists on PR #{} at {}:{}–{}",
+                entry.pr.number,
+                comment.path,
+                comment.start_line,
+                comment.line
+            );
+        }
     }
 
     if let Some(old) = legacy_archive {
@@ -811,11 +796,9 @@ fn review_info(cli: &Cli, directory: &Path, json_output: bool) -> Result<()> {
 
     let items: Vec<Value> = entries
         .iter()
-        .map(|entry| {
-            let draft_path = state.join(&entry.draft_key).join("draft.json");
-            let draft = fs::read(&draft_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Draft>(&bytes).ok());
+        .map(|entry| -> Result<Value> {
+            let draft_dir = state.join(&entry.draft_key);
+            let draft = load_draft_readonly(&draft_dir)?;
             let draft_comment_count = draft.as_ref().map_or(0, |d| {
                 if d.pr.same_revision(&entry.pr) {
                     d.pending_comments().len()
@@ -842,7 +825,7 @@ fn review_info(cli: &Cli, directory: &Path, json_output: bool) -> Result<()> {
                     })
                 })
                 .collect();
-            json!({
+            Ok(json!({
                 "number": entry.pr.number,
                 "title": entry.pr.title,
                 "url": entry.pr.url,
@@ -856,9 +839,9 @@ fn review_info(cli: &Cli, directory: &Path, json_output: bool) -> Result<()> {
                 "submitted_state": submitted_state,
                 "has_uncertain_attempt": has_uncertain_attempt,
                 "is_current": is_current,
-            })
+            }))
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     if json_output {
         println!("{}", serde_json::to_string_pretty(&items)?);
@@ -968,25 +951,27 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
     let state = chosen_state(cli, &root)?;
     let git_dir = workspace_git_dir(&root)?;
     let state = prepare_directory(&root, &git_dir, &state, None)?;
-    let _workspace = Store::at(&state.join("workspace"))?;
-
-    let (entry, current_rev) = review_stack::current_review(&root, &state)?
-        .context("Not on a PR review revision. Open a PR stack with Ctrl-Shift-G first.")?;
-    ensure!(
-        current_rev.commit_id == entry.commit_id,
-        "This review revision has local edits. Run `jj restore --from {}` so line numbers match GitHub",
-        entry.pr.head_sha
-    );
-    let client = Client {
-        root: root.clone(),
-        git_dir,
-        host: entry.pr.host.clone(),
-        repo: entry.pr.repo.clone(),
-        reviewer: entry.pr.reviewer.clone(),
+    let (entry, client, store) = {
+        let _workspace = Store::at(&state.join("workspace"))?;
+        let (entry, current_rev) = review_stack::current_review(&root, &state)?
+            .context("Not on a PR review revision. Open a PR stack with Ctrl-Shift-G first.")?;
+        ensure!(
+            current_rev.commit_id == entry.commit_id,
+            "This review revision has local edits. Run `jj restore --from {}` so line numbers match GitHub",
+            entry.pr.head_sha
+        );
+        let client = Client {
+            root: root.clone(),
+            git_dir,
+            host: entry.pr.host.clone(),
+            repo: entry.pr.repo.clone(),
+            reviewer: entry.pr.reviewer.clone(),
+        };
+        client.check_explicit_pr(&entry.pr, cli.pr.as_deref(), cli.repo.as_deref())?;
+        let store = Store::open(&state, &entry.pr)?;
+        (entry, client, store)
     };
-    client.check_explicit_pr(&entry.pr, cli.pr.as_deref(), cli.repo.as_deref())?;
 
-    let store = Store::open(&state, &entry.pr)?;
     let mut draft = store
         .load()?
         .unwrap_or_else(|| Draft::new(entry.pr.clone()));
@@ -1000,7 +985,7 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
     let selection_root = configured_root(directory, &root);
     let relative_path = repo_path(&selection_root, &selection.file)?;
     let blob = client.blob(&entry.pr.head_sha, &relative_path)?;
-    let validated = make_comment(
+    let mut comment = make_comment(
         &selection_root,
         &selection,
         &blob,
@@ -1012,39 +997,42 @@ fn comment_local(cli: &Cli, directory: &Path, selection: Selection, agent: bool)
     println!(
         "{}:{}–{} — RIGHT",
         printable(&relative_path),
-        validated.start_line,
-        validated.line
+        comment.start_line,
+        comment.line
     );
     println!(
         "{} comments saved. Save and close the message tab to save this comment. A blank message cancels.",
         draft.comments.len()
     );
     io::stdout().flush()?;
-    let template = comment_template(&validated, &blob)?;
-    let body = review_summary(&edit_message(
+    let template = comment_template(&comment, &blob)?;
+    let body = trim_blank_edges(&review_summary(&edit_message(
         &store,
         cli.editor.as_deref(),
         &template,
         "comment",
-    )?);
-    if body.trim().is_empty() {
+    )?));
+    if body.is_empty() {
         println!("Blank comment: cancelled. Existing comments kept.");
         return Ok(());
     }
 
-    // Re-verify @ did not move while writing the comment.
+    // Re-verify @ did not move and the file still matches the PR blob while writing the comment.
     let after_rev = review_stack::current_revision(&root)?;
     ensure!(
         after_rev.change_id == entry.change_id && after_rev.commit_id == entry.commit_id,
         "jj @ changed while writing the comment; nothing saved"
     );
-    let mut comment = make_comment(
-        &selection_root,
-        &selection,
-        &blob,
-        &entry.files,
-        body.trim().to_owned(),
-    )?;
+    let disk = fs::read(&selection.file).context("cannot read selected file from disk")?;
+    if disk != blob {
+        let disk_text = std::str::from_utf8(&disk).context("selected file on disk is not text")?;
+        let blob_text = std::str::from_utf8(&blob).context("pull request blob is not text")?;
+        ensure!(
+            disk_text.replace("\r\n", "\n") == blob_text.replace("\r\n", "\n"),
+            "selected file on disk differs from the pull request blob; discard saved edits or refresh the review"
+        );
+    }
+    comment.body = body;
     comment.agent = agent;
     if let Some(old) = legacy_archive {
         let _ = store.archive(&old);
@@ -1157,15 +1145,18 @@ fn finish_review(cli: &Cli, directory: &Path) -> Result<()> {
         ReviewAction::RequestChanges { with_message } => ("REQUEST_CHANGES", with_message),
         ReviewAction::Cancel | ReviewAction::CloseStack => unreachable!(),
     };
-    submit(
+    let options = SubmitOptions {
+        current: &fresh_pr,
+        review_entry: Some(&entry),
+        event,
+        prompt_for_message,
+    };
+    submit::submit(
         &client,
         &store,
         &mut draft,
-        &fresh_pr,
-        Some(&entry),
-        event,
-        prompt_for_message,
-        cli.editor.as_deref(),
+        &options,
+        |store, initial, kind| edit_message(store, cli.editor.as_deref(), initial, kind),
     )?;
     // Stay on the review stack so the user can move to the next PR with ctrl-shift-k/j.
     Ok(())
@@ -1459,36 +1450,40 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
             } else {
                 bail!("Provide either a thread <INDEX> or --thread <THREAD_ID>");
             };
+            let store = feedback::open_thread_store(
+                &fb_dir,
+                &index.host,
+                &index.repo,
+                item.pr_number,
+                &item.thread.id,
+            )?;
             let non_interactive =
                 body.is_some() || body_file.is_some() || !io::stdin().is_terminal();
             let (reply_text, effective_agent) =
                 if let Some(raw) = read_body_input(body.as_deref(), body_file.as_deref())? {
                     (trim_blank_edges(&raw), *agent)
                 } else {
-                    let drafts = feedback::load_draft_map(&fb_dir);
-                    let existing_draft = drafts.get(&(item.pr_number, item.thread.id.clone()));
-                    let existing = existing_draft.and_then(|d| d.reply_body.as_deref());
-                    let existing_agent = existing_draft.is_some_and(|d| d.reply_agent);
+                    let existing_draft = feedback::load_draft(&store)?;
+                    let existing = existing_draft
+                        .as_ref()
+                        .and_then(|d| d.reply_body.as_deref());
+                    let existing_agent = existing_draft.as_ref().is_some_and(|d| d.reply_agent);
                     let template = feedback::reply_template(&item.thread, existing);
-                    let store = feedback::open_thread_store(
-                        &fb_dir,
-                        &index.host,
-                        &index.repo,
-                        item.pr_number,
-                        &item.thread.id,
-                    )?;
                     let edited = edit_message(&store, cli.editor.as_deref(), &template, "reply")?;
-                    (review_summary(&edited), *agent || existing_agent)
+                    (
+                        trim_blank_edges(&review_summary(&edited)),
+                        *agent || existing_agent,
+                    )
                 };
-            if reply_text.trim().is_empty() {
+            if reply_text.is_empty() {
                 if non_interactive {
                     bail!("Reply body must not be empty");
                 }
                 println!("Blank reply: cancelled. Nothing saved.");
                 return Ok(());
             }
-            feedback::stage_reply(
-                &fb_dir,
+            feedback::stage_reply_in_store(
+                &store,
                 &index.host,
                 &index.repo,
                 &item.thread,
@@ -1626,314 +1621,6 @@ fn list(draft: &Draft, draft_dir: &Path, json_output: bool) -> Result<()> {
     Ok(())
 }
 
-fn fresh(client: &Client, draft: &Draft, review_entry: Option<&ReviewEntry>) -> Result<()> {
-    // For review-stack entries, @ was captured and verified at invocation time so the
-    // user can safely move the workspace while editing a summary or waiting on GitHub.
-    // Non-review checkouts still re-verify the working copy.
-    if review_entry.is_none() {
-        client.ensure_checkout(&draft.pr)?;
-    }
-    let current = client.read_pr(draft.pr.number)?;
-    draft.check_revision(&current)
-}
-
-fn submit(
-    client: &Client,
-    store: &Store,
-    draft: &mut Draft,
-    current: &PullRequest,
-    review_entry: Option<&ReviewEntry>,
-    event: &str,
-    prompt_for_message: bool,
-    editor: Option<&str>,
-) -> Result<()> {
-    draft.editable()?;
-    if draft.submitted.is_none() && reconcile_retry_history(client, store, draft)? {
-        return Ok(());
-    }
-    let legacy_archive = if draft.submitted.is_some() && !draft.comments.is_empty() {
-        Some(draft.clone())
-    } else {
-        None
-    };
-    draft.prepare_for_review(current)?;
-    ensure!(
-        event == "COMMENT" || !current.author.eq_ignore_ascii_case(&current.reviewer),
-        "GitHub does not allow approving or requesting changes on your own PR"
-    );
-    ensure!(
-        !client.pending_review(draft.pr.number)?,
-        "You already have a pending review on GitHub. Submit or discard it there first; this tool will not alter it"
-    );
-    let message = if prompt_for_message {
-        println!(
-            "Decision: {event}; {} inline comments. Save and close the message tab to submit. A blank message aborts.",
-            draft.comments.len()
-        );
-        let template = review_template(&draft.comments, |path| {
-            client.blob(&draft.pr.head_sha, path)
-        })?;
-        let message = review_summary(&edit_message(store, editor, &template, "review")?);
-        if message.trim().is_empty() {
-            println!("Blank review message: aborted. All comments kept; nothing published.");
-            return Ok(());
-        }
-        message
-    } else {
-        ensure!(
-            event == "APPROVE" || !draft.comments.is_empty(),
-            "Cannot submit a {event} review with no summary message and no inline comments"
-        );
-        println!(
-            "Decision: {event}; {} inline comments; no summary message.",
-            draft.comments.len()
-        );
-        String::new()
-    };
-    let files = client.files(draft.pr.number)?;
-    for (index, comment) in draft.comments.iter().enumerate() {
-        let blob = client.blob(&draft.pr.head_sha, &comment.path)?;
-        validate_comment(comment, &blob, &files).with_context(|| {
-            format!(
-                "Comment {} is no longer valid; nothing was submitted",
-                index + 1
-            )
-        })?;
-    }
-    ensure!(
-        !client.pending_review(draft.pr.number)?,
-        "A pending review appeared on GitHub while editing. Nothing submitted"
-    );
-    let previous_review_ids = client
-        .reviews(draft.pr.number)?
-        .iter()
-        .map(|review| {
-            review["id"]
-                .as_u64()
-                .context("Review response is missing its ID")
-        })
-        .collect::<Result<Vec<_>>>()?;
-    // A previously uncertain POST may have become visible while the editor was open.
-    if reconcile_retry_history(client, store, draft)? {
-        return Ok(());
-    }
-    // Read the head/base as late as possible; GitHub has no atomic expected-head condition.
-    fresh(client, draft, review_entry)?;
-    let payload = json!({
-        "commit_id": draft.pr.head_sha,
-        "event": event,
-        "body": message.trim(),
-        "comments": draft.comments.iter().map(Comment::api_value).collect::<Vec<_>>()
-    });
-    if let Some(old) = legacy_archive {
-        let _ = store.archive(&old);
-    }
-    draft.attempt = Some(Attempt {
-        payload: payload.clone(),
-        previous_review_ids,
-    });
-    store.save(draft)?;
-    let response = client
-        .submit(&draft.pr, &payload)
-        .context("Draft and submission attempt preserved. Run recover; do not blindly retry")?;
-    let receipt = verify_receipt(&response, &draft.pr, &payload)?;
-    let comment_count = draft.comments.len();
-    draft.record_submitted(store, receipt).context(
-        "GitHub accepted the review, but saving the receipt failed. Run recover before retrying",
-    )?;
-    let receipt = draft
-        .submitted
-        .as_ref()
-        .context("Missing submission receipt")?;
-    println!(
-        "Submitted {} with {} comments: {}",
-        receipt.state, comment_count, receipt.url
-    );
-    match client.read_pr(draft.pr.number) {
-        Ok(after) if !draft.pr.same_revision(&after) => eprintln!(
-            "Warning: the PR changed during submission. The review targets {}. Check GitHub before relying on this decision.",
-            draft.pr.head_sha
-        ),
-        Err(_) => eprintln!(
-            "Warning: could not recheck the PR after submission. The review above was submitted; do not retry it."
-        ),
-        _ => {}
-    }
-    Ok(())
-}
-
-fn verify_receipt(value: &Value, pr: &PullRequest, payload: &Value) -> Result<Receipt> {
-    ensure!(
-        review_matches(value, pr, payload),
-        "GitHub returned an unexpected review. Outcome is uncertain; run recover before retrying"
-    );
-    let id = value["id"]
-        .as_u64()
-        .filter(|id| *id > 0)
-        .context("Review response has no valid ID; run recover")?;
-    Ok(Receipt {
-        id,
-        url: value["html_url"]
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("{}#pullrequestreview-{id}", pr.url)),
-        state: value["state"]
-            .as_str()
-            .context("Missing review state")?
-            .to_owned(),
-    })
-}
-
-fn review_matches(value: &Value, pr: &PullRequest, payload: &Value) -> bool {
-    let state = match payload["event"].as_str() {
-        Some("COMMENT") => "COMMENTED",
-        Some("APPROVE") => "APPROVED",
-        Some("REQUEST_CHANGES") => "CHANGES_REQUESTED",
-        _ => return false,
-    };
-    let body_matches = (value["body"].is_string() || value["body"].is_null())
-        && value["body"].as_str().unwrap_or("") == payload["body"].as_str().unwrap_or("");
-    (value["state"] == state || (state != "COMMENTED" && value["state"] == "DISMISSED"))
-        && value["commit_id"] == pr.head_sha
-        && body_matches
-        && value["user"]["login"]
-            .as_str()
-            .is_some_and(|login| login.eq_ignore_ascii_case(&pr.reviewer))
-}
-
-fn comments_match(actual: &[Value], payload: &Value) -> bool {
-    let Some(expected) = payload["comments"].as_array() else {
-        return false;
-    };
-    if actual.len() != expected.len() {
-        return false;
-    }
-    let mut unmatched: Vec<_> = actual.iter().collect();
-    for wanted in expected {
-        let Some(index) = unmatched.iter().position(|got| {
-            ["path", "body", "side", "start_side"]
-                .iter()
-                .all(|key| got[*key] == wanted[*key])
-                && got["original_commit_id"] == payload["commit_id"]
-                && got["original_line"] == wanted["line"]
-                && got["original_start_line"] == wanted["start_line"]
-        }) else {
-            return false;
-        };
-        unmatched.remove(index);
-    }
-    true
-}
-
-/// Keep the original baselines across retries so a delayed POST cannot be mistaken
-/// for a review that predates our submission. Current comment coordinates may move.
-fn reconcile(client: &Client, draft: &Draft) -> Result<Option<Receipt>> {
-    client.authenticated_reviewer()?;
-    let attempts: Vec<_> = draft
-        .retry_history
-        .iter()
-        .chain(draft.attempt.iter())
-        .collect();
-    ensure!(!attempts.is_empty(), "No uncertain submission to recover");
-    let mut matches = vec![];
-    let mut has_new_review = false;
-    for review in client.reviews(draft.pr.number)? {
-        let id = review["id"]
-            .as_u64()
-            .filter(|id| *id > 0)
-            .context("Review response is missing its ID; recovery remains blocked")?;
-        if !review["user"]["login"]
-            .as_str()
-            .is_some_and(|login| login.eq_ignore_ascii_case(&draft.pr.reviewer))
-        {
-            continue;
-        }
-        for attempt in &attempts {
-            if attempt.previous_review_ids.contains(&id) {
-                continue;
-            }
-            has_new_review = true;
-            if review_matches(&review, &draft.pr, &attempt.payload)
-                && comments_match(
-                    &client.review_comments(draft.pr.number, id)?,
-                    &attempt.payload,
-                )
-            {
-                matches.push(verify_receipt(&review, &draft.pr, &attempt.payload)?);
-                break;
-            }
-        }
-    }
-    ensure!(
-        matches.len() <= 1,
-        "Multiple matching reviews found. Inspect GitHub; draft kept locked against another submission"
-    );
-    if let Some(receipt) = matches.pop() {
-        return Ok(Some(receipt));
-    }
-    ensure!(
-        !has_new_review,
-        "New reviews exist, but none exactly match this attempt. Inspect GitHub; no retry enabled"
-    );
-    Ok(None)
-}
-
-fn record_recovery(store: &Store, draft: &mut Draft, receipt: Receipt) -> Result<()> {
-    println!(
-        "Recovered submitted review: {} — {}",
-        receipt.state, receipt.url
-    );
-    draft.record_submitted(store, receipt)
-}
-
-fn reconcile_retry_history(client: &Client, store: &Store, draft: &mut Draft) -> Result<bool> {
-    if !draft.retry_history.is_empty()
-        && let Some(receipt) = reconcile(client, draft)?
-    {
-        record_recovery(store, draft, receipt)?;
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn recover(client: &Client, store: &Store, draft: &mut Draft, retry: bool) -> Result<()> {
-    if let Some(receipt) = &draft.submitted {
-        println!("Already submitted: {} — {}", receipt.state, receipt.url);
-        return Ok(());
-    }
-    if let Some(receipt) = reconcile(client, draft)? {
-        return record_recovery(store, draft, receipt);
-    }
-    if draft.attempt.is_none() {
-        println!(
-            "Retry is already enabled. Previous attempts will be checked again before submitting."
-        );
-        return Ok(());
-    }
-    if !retry {
-        println!(
-            "No matching review found. The attempt is still blocked; a delayed server response is possible. Check GitHub, then use recover --retry to explicitly enable another attempt."
-        );
-        return Ok(());
-    }
-    if confirm(
-        "Confirm on GitHub that this review was NOT submitted. A delayed write could cause a duplicate. Type yes to enable a later retry: ",
-    )? {
-        let archive = store.archive(draft)?;
-        if let Some(attempt) = draft.attempt.take() {
-            draft.retry_history.push(attempt);
-        }
-        store.save(draft)?;
-        println!(
-            "Retry enabled; no review sent. Previous attempt saved at {}. Run submit-comment, approve, or request-changes again when ready.",
-            archive.display()
-        );
-    } else {
-        println!("Cancelled; uncertain attempt kept.");
-    }
-    Ok(())
-}
-
 fn edit_message(
     store: &Store,
     override_editor: Option<&str>,
@@ -1942,8 +1629,16 @@ fn edit_message(
 ) -> Result<String> {
     let editor = override_editor
         .map(str::to_owned)
-        .or_else(|| std::env::var("ZED_PR_REVIEW_EDITOR").ok())
-        .or_else(|| std::env::var("EDITOR").ok())
+        .or_else(|| {
+            std::env::var("ZED_PR_REVIEW_EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            std::env::var("EDITOR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
         .unwrap_or_else(|| "vim".into());
     let args = shell_words::split(&editor).context("Invalid editor command quoting")?;
     let program = args
@@ -1980,8 +1675,10 @@ fn edit_message(
         "Editor failed ({status}); nothing submitted. Message kept at {}",
         path.display()
     );
-    fs::read_to_string(&path)
-        .with_context(|| format!("Cannot read {}; nothing submitted", path.display()))
+    let content = fs::read_to_string(&path)
+        .with_context(|| format!("Cannot read {}; nothing submitted", path.display()))?;
+    let _ = fs::remove_file(&path);
+    Ok(content)
 }
 
 fn read_stdin() -> Result<String> {
@@ -2067,23 +1764,21 @@ fn watch_terminal(action: &Action) -> bool {
         && io::stdout().is_terminal()
 }
 
-fn navigate_local(root: &Path, action: &Action) -> Result<()> {
-    if watch_terminal(action) {
+fn navigate_local(cli: &Cli, root: &Path) -> Result<()> {
+    if watch_terminal(&cli.command) {
         return zed_pr_review::log_view::run(root);
     }
-    let _workspace = if matches!(action, Action::Sb | Action::Sf)
-        && root
-            .join("scratch/zed-pr-review")
-            .symlink_metadata()
-            .is_ok()
+    let state_path = chosen_state(cli, root)?;
+    let _workspace = if matches!(cli.command, Action::Sb | Action::Sf)
+        && state_path.symlink_metadata().is_ok()
     {
         let git_dir = workspace_git_dir(root)?;
-        let state = prepare_directory(root, &git_dir, &root.join("scratch/zed-pr-review"), None)?;
+        let state = prepare_directory(root, &git_dir, &state_path, None)?;
         Some(Store::at(&state.join("workspace"))?)
     } else {
         None
     };
-    let (program, args): (&str, &[&str]) = match action {
+    let (program, args): (&str, &[&str]) = match &cli.command {
         Action::Stack { .. } => ("jj", &["l", "--color", "always"]),
         Action::Sb => ("jj", &["sb"]),
         Action::Sf => ("jj", &["sf"]),
@@ -2123,33 +1818,4 @@ fn open_pr(cli: &Cli, directory: &Path) -> Result<()> {
     let _workspace = Store::at(&state.join("workspace"))?;
     review_stack::open_stack(&client, &pr, &state)?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_compares_comment_multisets() {
-        let payload = json!({
-            "commit_id": "a".repeat(40),
-            "comments": [
-                {"path": "a.rs", "body": "one", "line": 3, "side": "RIGHT"},
-                {"path": "a.rs", "body": "one", "line": 3, "side": "RIGHT"},
-            ]
-        });
-        let comment = json!({
-            "path": "a.rs", "body": "one", "side": "RIGHT",
-            "original_commit_id": "a".repeat(40), "original_line": 3,
-        });
-        let other = json!({
-            "path": "a.rs", "body": "two", "side": "RIGHT",
-            "original_commit_id": "a".repeat(40), "original_line": 3,
-        });
-        assert!(comments_match(
-            &[comment.clone(), comment.clone()],
-            &payload
-        ));
-        assert!(!comments_match(&[comment, other], &payload));
-    }
 }

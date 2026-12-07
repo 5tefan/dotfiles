@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,9 +19,10 @@ use crate::push::{self, StackBookmark};
 use crate::store::{Store, private_directory};
 
 const DRAFT_VERSION: u32 = 1;
-const INDEX_VERSION: u32 = 1;
+pub(crate) const INDEX_VERSION: u32 = 1;
 const BADGE_POLL_INTERVAL: Duration = Duration::from_secs(90);
 const MAX_BOOKMARKS_PER_QUERY: usize = 25;
+const MAX_FETCH_CONCURRENCY: usize = 6;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReplyReceipt {
@@ -89,11 +91,14 @@ impl FeedbackDraft {
         }
     }
 
-    pub fn has_staged_work(&self) -> bool {
+    pub fn has_reply(&self) -> bool {
         self.reply_body
             .as_deref()
             .is_some_and(|b| !b.trim().is_empty())
-            || self.resolve
+    }
+
+    pub fn has_staged_work(&self) -> bool {
+        self.has_reply() || self.resolve
     }
 
     pub fn editable(&self) -> Result<()> {
@@ -258,24 +263,31 @@ pub fn load_index(feedback_dir: &Path) -> Result<Option<FeedbackIndex>> {
 
 /// Read all saved feedback drafts under `feedback_dir` (read-only snapshot).
 pub fn list_all_drafts(feedback_dir: &Path) -> Result<Vec<(PathBuf, FeedbackDraft)>> {
-    if !feedback_dir.exists() {
-        return Ok(Vec::new());
-    }
+    let entries = match fs::read_dir(feedback_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).context("Cannot read feedback state directory"),
+    };
     let mut drafts = Vec::new();
-    for entry in fs::read_dir(feedback_dir).context("Cannot read feedback state directory")? {
-        let entry = entry?;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
         }
         let draft_path = dir.join("draft.json");
-        if !draft_path.is_file() {
+        let bytes = match fs::read(&draft_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => continue,
+        };
+        let Ok(draft) = serde_json::from_slice::<FeedbackDraft>(&bytes) else {
             continue;
-        }
-        let bytes = fs::read(&draft_path)
-            .with_context(|| format!("Cannot read {}", draft_path.display()))?;
-        let draft: FeedbackDraft = serde_json::from_slice(&bytes)
-            .with_context(|| format!("Invalid feedback draft at {}", draft_path.display()))?;
+        };
         if draft.version == DRAFT_VERSION {
             drafts.push((dir, draft));
         }
@@ -335,24 +347,7 @@ pub fn fetch_stack_feedback(
     }
 
     let bookmarks = push::discover_stack_bookmarks(&client.root, &client.git_dir, revset, true)?;
-    let mut groups = Vec::new();
-    for bm in bookmarks {
-        let prs = client.list_prs_for_head(&bm.bookmark)?;
-        let Some(pr) = prs.into_iter().find(|p| p.state == BranchPrState::Open) else {
-            continue;
-        };
-        let threads = client.fetch_review_threads(pr.number, &bm.bookmark, &pr.head_sha)?;
-        groups.push(IndexedGroup {
-            bookmark: bm.bookmark,
-            change_id: bm.change_id,
-            commit_id: bm.commit_id,
-            pr_number: pr.number,
-            pr_title: pr.title,
-            pr_url: pr.url,
-            head_sha: pr.head_sha,
-            threads,
-        });
-    }
+    let groups = fetch_bookmark_groups(client, bookmarks)?;
 
     Ok(FeedbackIndex {
         version: INDEX_VERSION,
@@ -360,6 +355,68 @@ pub fn fetch_stack_feedback(
         repo: client.repo.clone(),
         groups,
     })
+}
+
+fn fetch_bookmark_group(client: &Client, bm: &StackBookmark) -> Result<Option<IndexedGroup>> {
+    let prs = client.list_prs_for_head(&bm.bookmark)?;
+    let Some(pr) = prs.into_iter().find(|p| p.state == BranchPrState::Open) else {
+        return Ok(None);
+    };
+    let threads = client.fetch_review_threads(pr.number, &bm.bookmark, &pr.head_sha)?;
+    Ok(Some(IndexedGroup {
+        bookmark: bm.bookmark.clone(),
+        change_id: bm.change_id.clone(),
+        commit_id: bm.commit_id.clone(),
+        pr_number: pr.number,
+        pr_title: pr.title,
+        pr_url: pr.url,
+        head_sha: pr.head_sha,
+        threads,
+    }))
+}
+
+fn fetch_bookmark_groups(
+    client: &Client,
+    bookmarks: Vec<StackBookmark>,
+) -> Result<Vec<IndexedGroup>> {
+    if bookmarks.len() <= 1 {
+        let mut groups = Vec::new();
+        for bm in &bookmarks {
+            if let Some(group) = fetch_bookmark_group(client, bm)? {
+                groups.push(group);
+            }
+        }
+        return Ok(groups);
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<Option<IndexedGroup>>>>> =
+        Mutex::new((0..bookmarks.len()).map(|_| None).collect());
+    let workers = bookmarks.len().min(MAX_FETCH_CONCURRENCY);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= bookmarks.len() {
+                        break;
+                    }
+                    let res = fetch_bookmark_group(client, &bookmarks[idx]);
+                    if let Ok(mut guard) = results.lock() {
+                        guard[idx] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut groups = Vec::new();
+    for slot in results.into_inner().expect("fetch results mutex poisoned") {
+        if let Some(group) = slot.expect("bookmark fetch slot missing")? {
+            groups.push(group);
+        }
+    }
+    Ok(groups)
 }
 
 fn lookup_local_bookmark_ids(
@@ -445,16 +502,44 @@ pub fn thread_by_id(
     thread_id: &str,
     include_all: bool,
 ) -> Result<IndexedThread> {
-    let matches: Vec<IndexedThread> = visible_threads(index, include_all)
-        .into_iter()
-        .filter(|t| t.thread.id == thread_id && pr_number.is_none_or(|n| t.pr_number == n))
-        .collect();
-    if matches.is_empty() {
-        if !include_all
-            && visible_threads(index, true)
-                .into_iter()
-                .any(|t| t.thread.id == thread_id && pr_number.is_none_or(|n| t.pr_number == n))
-        {
+    let mut next_index = 1usize;
+    let mut matched: Option<IndexedThread> = None;
+    let mut match_count = 0usize;
+    let mut resolved_match = false;
+
+    for (group_index, group) in index.groups.iter().enumerate() {
+        let pr_matches = pr_number.is_none_or(|n| group.pr_number == n);
+        for thread in &group.threads {
+            if !include_all && thread.is_resolved {
+                if pr_matches && thread.id == thread_id {
+                    resolved_match = true;
+                }
+                continue;
+            }
+            let idx = next_index;
+            next_index += 1;
+            if pr_matches && thread.id == thread_id {
+                match_count += 1;
+                if matched.is_none() {
+                    matched = Some(IndexedThread {
+                        index: idx,
+                        group_index,
+                        bookmark: group.bookmark.clone(),
+                        change_id: group.change_id.clone(),
+                        commit_id: group.commit_id.clone(),
+                        pr_number: group.pr_number,
+                        pr_title: group.pr_title.clone(),
+                        pr_url: group.pr_url.clone(),
+                        head_sha: group.head_sha.clone(),
+                        thread: thread.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    if match_count == 0 {
+        if resolved_match {
             bail!("Thread {thread_id} is already resolved; pass --all to target resolved threads");
         }
         match pr_number {
@@ -463,10 +548,38 @@ pub fn thread_by_id(
         }
     }
     ensure!(
-        matches.len() == 1,
+        match_count == 1,
         "Thread {thread_id} matched multiple PRs; pass --pr <NUMBER>"
     );
-    Ok(matches.into_iter().next().unwrap())
+    Ok(matched.unwrap())
+}
+
+/// Stage or update a local reply for a review thread using an already-locked store.
+pub fn stage_reply_in_store(
+    store: &Store,
+    host: &str,
+    repo: &str,
+    thread: &ReviewThread,
+    body: &str,
+    agent: bool,
+) -> Result<FeedbackDraft> {
+    let trimmed = body.trim();
+    ensure!(!trimmed.is_empty(), "Reply body must not be empty");
+    let mut draft =
+        load_draft(store)?.unwrap_or_else(|| FeedbackDraft::from_thread(host, repo, thread));
+    draft.editable()?;
+    draft.bookmark = thread.bookmark.clone();
+    draft.path = thread.path.clone();
+    draft.line = thread.effective_line();
+    // Refresh baseline only if the user hasn't already staged work on an earlier snapshot.
+    if !draft.has_staged_work() {
+        draft.baseline_comment_ids = thread.comment_ids();
+    }
+    draft.reply_body = Some(trimmed.to_owned());
+    draft.reply_agent = agent;
+    draft.submitted = None;
+    save_draft(store, &draft)?;
+    Ok(draft)
 }
 
 /// Stage or update a local reply for a review thread.
@@ -481,21 +594,7 @@ pub fn stage_reply(
     let trimmed = body.trim();
     ensure!(!trimmed.is_empty(), "Reply body must not be empty");
     let store = open_thread_store(feedback_dir, host, repo, thread.pr_number, &thread.id)?;
-    let mut draft =
-        load_draft(&store)?.unwrap_or_else(|| FeedbackDraft::from_thread(host, repo, thread));
-    draft.editable()?;
-    draft.bookmark = thread.bookmark.clone();
-    draft.path = thread.path.clone();
-    draft.line = thread.effective_line();
-    // Refresh baseline only if the user hasn't already staged work on an earlier snapshot.
-    if !draft.has_staged_work() {
-        draft.baseline_comment_ids = thread.comment_ids();
-    }
-    draft.reply_body = Some(trimmed.to_owned());
-    draft.reply_agent = agent;
-    draft.submitted = None;
-    save_draft(&store, &draft)?;
-    Ok(draft)
+    stage_reply_in_store(&store, host, repo, thread, trimmed, agent)
 }
 
 /// Stage or clear the local resolution flag for a review thread.
@@ -561,11 +660,18 @@ pub fn discard_all_staged(feedback_dir: &Path) -> Result<usize> {
         draft.editable()?;
     }
     let mut cleared = 0;
-    for (dir, draft) in drafts {
-        if !draft.has_staged_work() {
+    for (dir, snapshot) in drafts {
+        if !snapshot.has_staged_work() {
             continue;
         }
         let store = Store::at(&dir)?;
+        let Some(draft) = load_draft(&store)? else {
+            continue;
+        };
+        draft.editable()?;
+        if !draft.has_staged_work() {
+            continue;
+        }
         let _ = archive_draft(&store, &draft)?;
         clear_draft(&store)?;
         cleared += 1;
@@ -683,12 +789,19 @@ pub fn open_in_zed(
         && !change_id.is_empty()
     {
         if checkout {
-            let status = Command::new("jj")
+            let output = Command::new("jj")
                 .current_dir(root)
                 .args(["edit", change_id])
-                .status()
+                .output()
                 .context("Failed to run `jj edit`")?;
-            ensure!(status.success(), "`jj edit {change_id}` failed ({status})");
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let detail = stderr.trim();
+                if detail.is_empty() {
+                    bail!("`jj edit {change_id}` failed ({})", output.status);
+                }
+                bail!("`jj edit {change_id}` failed ({}): {detail}", output.status);
+            }
         } else if let Ok(current) = current_change_id(root)
             && current != change_id
         {
@@ -703,15 +816,22 @@ pub fn open_in_zed(
         Some(l) if l > 0 => format!("{}:{l}", abs_path.display()),
         _ => abs_path.display().to_string(),
     };
-    let status = Command::new("zed")
+    let output = Command::new("zed")
         .arg("--existing")
         .arg(&target)
-        .status()
+        .output()
         .with_context(|| format!("Failed to launch `zed --existing {target}`"))?;
-    ensure!(
-        status.success(),
-        "`zed --existing {target}` exited with {status}"
-    );
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        if detail.is_empty() {
+            bail!("`zed --existing {target}` exited with {}", output.status);
+        }
+        bail!(
+            "`zed --existing {target}` exited with {}: {detail}",
+            output.status
+        );
+    }
     Ok(warning)
 }
 
@@ -823,14 +943,7 @@ pub fn publish_staged(
         }
     }
 
-    let reply_count = targets
-        .iter()
-        .filter(|(_, d)| {
-            d.reply_body
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty())
-        })
-        .count();
+    let reply_count = targets.iter().filter(|(_, d)| d.has_reply()).count();
     let resolve_count = targets.iter().filter(|(_, d)| d.resolve).count();
 
     println!(
@@ -847,11 +960,7 @@ pub fn publish_staged(
             None => draft.path.clone(),
         };
         let mut actions = Vec::new();
-        if draft
-            .reply_body
-            .as_deref()
-            .is_some_and(|b| !b.trim().is_empty())
-        {
+        if draft.has_reply() {
             actions.push("reply");
         }
         if draft.resolve {
@@ -1070,6 +1179,7 @@ pub fn recover_attempts(
             draft.baseline_comment_ids = live.comment_ids();
             draft.attempt = None;
             draft.reply_body = None;
+            draft.reply_agent = false;
             draft.resolve = false;
             save_draft(&store, &draft)?;
             println!(
@@ -1081,9 +1191,16 @@ pub fn recover_attempts(
         }
 
         // Persist any newly discovered partial progress (e.g. reply landed, resolve didn't).
-        if attempt.reply_posted.is_some() {
+        if let Some(ref receipt) = attempt.reply_posted {
             draft.reply_body = None;
-            draft.baseline_comment_ids = live.comment_ids();
+            draft.reply_agent = false;
+            if !draft
+                .baseline_comment_ids
+                .iter()
+                .any(|id| id == &receipt.comment_id)
+            {
+                draft.baseline_comment_ids.push(receipt.comment_id.clone());
+            }
         }
         draft.attempt = Some(attempt.clone());
         save_draft(&store, &draft)?;
@@ -1173,11 +1290,7 @@ pub fn summarize_staged(feedback_dir: &Path, host: &str, repo: &str) -> StagedFe
         }
         if draft.has_staged_work() {
             summary.staged_threads += 1;
-            if draft
-                .reply_body
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty())
-            {
+            if draft.has_reply() {
                 summary.staged_replies += 1;
             }
             if draft.resolve {
@@ -1256,10 +1369,14 @@ fn run_badge_worker(
             git_dir = github::workspace_git_dir(root).ok();
         }
         let Some(ref gd) = git_dir else {
+            backoff.record_failure(false);
+            last_poll = Some(Instant::now());
             continue;
         };
 
         let Ok(pushed_bms) = push::local_pushed_bookmarks(root, gd) else {
+            backoff.record_failure(false);
+            last_poll = Some(Instant::now());
             continue;
         };
         let visible_bms: BTreeMap<String, String> = pushed_bms

@@ -14,8 +14,11 @@ impl Drop for Driver {
     fn drop(&mut self) {
         // The helper creates a session containing the viewer and all of its jj
         // children. Clean up the group on success, assertion failure, or timeout.
-        // SAFETY: this PID came from our Child; the negative value targets only
-        // its process group, never the test runner's group.
+        if matches!(self.0.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // SAFETY: this PID came from our Child and has not been reaped yet; the
+        // negative value targets only its process group, never the test runner's group.
         unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
         if !matches!(self.0.try_wait(), Ok(Some(_))) {
             let _ = self.0.kill();

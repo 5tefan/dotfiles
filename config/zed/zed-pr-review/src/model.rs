@@ -1,3 +1,4 @@
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::message::format_agent_body;
@@ -53,9 +54,9 @@ pub struct Comment {
 }
 
 impl Comment {
-    pub fn api_value(&self) -> serde_json::Value {
+    pub fn api_value(&self) -> Result<serde_json::Value> {
         let body = if self.agent {
-            format_agent_body(&self.body).unwrap_or_else(|_| self.body.clone())
+            format_agent_body(&self.body)?
         } else {
             self.body.clone()
         };
@@ -66,7 +67,7 @@ impl Comment {
             value["start_line"] = self.start_line.into();
             value["start_side"] = "RIGHT".into();
         }
-        value
+        Ok(value)
     }
 }
 
@@ -131,14 +132,15 @@ mod tests {
             agent: false,
         };
         assert_eq!(
-            comment.api_value(),
+            comment.api_value().unwrap(),
             serde_json::json!({
                 "path": "a.rs", "body": "feedback", "line": 3, "side": "RIGHT"
             })
         );
         comment.line = 5;
-        assert_eq!(comment.api_value()["start_line"], 3);
-        assert_eq!(comment.api_value()["start_side"], "RIGHT");
+        let multi = comment.api_value().unwrap();
+        assert_eq!(multi["start_line"], 3);
+        assert_eq!(multi["start_side"], "RIGHT");
     }
 
     #[test]
@@ -153,9 +155,15 @@ mod tests {
             agent: true,
         };
         assert_eq!(
-            comment.api_value()["body"],
+            comment.api_value().unwrap()["body"],
             "> First paragraph.\n>\n> Second paragraph.\n\n\\- an agent"
         );
         assert_eq!(comment.body, "First paragraph.\n\nSecond paragraph.");
+
+        let blank_agent = Comment {
+            body: "   \n\t  ".into(),
+            ..comment
+        };
+        assert!(blank_agent.api_value().is_err());
     }
 }

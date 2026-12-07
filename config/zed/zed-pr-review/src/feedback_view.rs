@@ -7,12 +7,15 @@
 //!   alongside existing GitHub review threads on that PR.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsString;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use crossterm::event::{
@@ -27,14 +30,16 @@ use ratatui::{Frame, Terminal};
 
 use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedGroup, IndexedThread};
 use crate::github::Client;
+use crate::highlight::highlight_code_line;
 use crate::log_data::is_valid_pr_url;
-use crate::log_view::{Screen, open_url_in_browser, plain_status};
+use crate::log_view::open_url_in_browser;
 use crate::markdown::render_markdown;
 use crate::message::review_summary;
-use crate::model::{Comment, PrLink, PullRequest};
+use crate::model::{Comment, PrLink, PullRequest, ThreadComment};
 use crate::push;
 use crate::review_stack;
 use crate::store::{Draft, Store};
+use crate::tui::{Screen, plain_status};
 
 const SNIPPET_CONTEXT: usize = 4;
 const WATCH_INTERVAL: Duration = Duration::from_millis(500);
@@ -90,10 +95,159 @@ enum HitAction {
     Trigger(PendingAction),
 }
 
+type DraftMap = HashMap<u64, HashMap<String, FeedbackDraft>>;
+
 struct SnippetLine {
     line_no: u32,
     highlighted: bool,
     spans: Vec<Span<'static>>,
+}
+
+struct SnippetCache {
+    path: String,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+    head_sha: Option<String>,
+    lines: Vec<SnippetLine>,
+}
+
+impl SnippetCache {
+    fn matches(
+        &self,
+        path: &str,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+        head_sha: Option<&str>,
+    ) -> bool {
+        self.path == path
+            && self.start_line == start_line
+            && self.end_line == end_line
+            && self.head_sha.as_deref() == head_sha
+    }
+}
+
+enum DetailBodyKey {
+    Thread {
+        pr_number: u64,
+        thread_id: String,
+        path: String,
+        comments_hash: u64,
+        reply_body: Option<String>,
+        reply_agent: bool,
+        resolve: bool,
+    },
+    ReviewComment {
+        comment_index: usize,
+        comment: Comment,
+    },
+}
+
+struct DetailBodyCache {
+    key: DetailBodyKey,
+    lines: Vec<Line<'static>>,
+}
+
+impl DetailBodyCache {
+    fn matches_thread(
+        &self,
+        item: &IndexedThread,
+        comments_hash: u64,
+        draft: Option<&FeedbackDraft>,
+    ) -> bool {
+        let reply_body = draft.and_then(|d| d.reply_body.as_deref());
+        let reply_agent = draft.is_some_and(|d| d.reply_agent);
+        let resolve = draft.is_some_and(|d| d.resolve);
+        matches!(
+            &self.key,
+            DetailBodyKey::Thread {
+                pr_number,
+                thread_id,
+                path,
+                comments_hash: cached_hash,
+                reply_body: cached_reply,
+                reply_agent: cached_agent,
+                resolve: cached_resolve,
+            } if *pr_number == item.pr_number
+                && thread_id == &item.thread.id
+                && path == &item.thread.path
+                && *cached_hash == comments_hash
+                && cached_reply.as_deref() == reply_body
+                && *cached_agent == reply_agent
+                && *cached_resolve == resolve
+        )
+    }
+
+    fn matches_review_comment(&self, comment_index: usize, comment: &Comment) -> bool {
+        matches!(
+            &self.key,
+            DetailBodyKey::ReviewComment {
+                comment_index: cached_idx,
+                comment: cached_comment,
+            } if *cached_idx == comment_index && cached_comment == comment
+        )
+    }
+}
+
+fn hash_thread_comments(comments: &[ThreadComment]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    comments.len().hash(&mut hasher);
+    for c in comments {
+        c.id.hash(&mut hasher);
+        c.author.hash(&mut hasher);
+        c.created_at.hash(&mut hasher);
+        c.body.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn load_nested_draft_map(feedback_dir: &Path) -> DraftMap {
+    let mut map: DraftMap = HashMap::new();
+    if let Ok(drafts) = feedback::list_all_drafts(feedback_dir) {
+        for (_, draft) in drafts {
+            map.entry(draft.pr_number)
+                .or_default()
+                .insert(draft.thread_id.clone(), draft);
+        }
+    }
+    map
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FeedbackDirFingerprint {
+    dir_mtime: Option<SystemTime>,
+    entries: Vec<(OsString, Option<SystemTime>, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewDraftFingerprint {
+    draft_dir: PathBuf,
+    file: Option<(Option<SystemTime>, u64)>,
+}
+
+fn file_fingerprint(path: &Path) -> Option<(Option<SystemTime>, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+fn feedback_dir_fingerprint(feedback_dir: &Path) -> FeedbackDirFingerprint {
+    let dir_mtime = fs::metadata(feedback_dir)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let Ok(read_dir) = fs::read_dir(feedback_dir) else {
+        return FeedbackDirFingerprint {
+            dir_mtime,
+            entries: Vec::new(),
+        };
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let draft_path = entry.path().join("draft.json");
+        if let Some((mtime, len)) = file_fingerprint(&draft_path) {
+            entries.push((entry.file_name(), mtime, len));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    FeedbackDirFingerprint { dir_mtime, entries }
 }
 
 struct AppState {
@@ -107,15 +261,17 @@ struct AppState {
     current_change_id: Option<String>,
     status: String,
     index: FeedbackIndex,
-    drafts: HashMap<(u64, String), FeedbackDraft>,
+    drafts: DraftMap,
     review_comments: Vec<Comment>,
     review_pr: Option<PullRequest>,
+    snippet_cache: Option<SnippetCache>,
+    body_cache: Option<DetailBodyCache>,
 }
 
 impl AppState {
     fn new(
         index: FeedbackIndex,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: DraftMap,
         review_pr: Option<PullRequest>,
         review_comments: Vec<Comment>,
         current_change_id: Option<String>,
@@ -137,9 +293,132 @@ impl AppState {
             drafts,
             review_comments,
             review_pr,
+            snippet_cache: None,
+            body_cache: None,
         };
         state.rebuild_rows(None);
         state
+    }
+
+    fn draft_for(&self, pr_number: u64, thread_id: &str) -> Option<&FeedbackDraft> {
+        self.drafts.get(&pr_number)?.get(thread_id)
+    }
+
+    fn insert_draft(&mut self, draft: FeedbackDraft) {
+        self.drafts
+            .entry(draft.pr_number)
+            .or_default()
+            .insert(draft.thread_id.clone(), draft);
+    }
+
+    fn remove_draft(&mut self, pr_number: u64, thread_id: &str) {
+        if let Some(by_thread) = self.drafts.get_mut(&pr_number) {
+            by_thread.remove(thread_id);
+            if by_thread.is_empty() {
+                self.drafts.remove(&pr_number);
+            }
+        }
+    }
+
+    fn all_drafts(&self) -> impl Iterator<Item = &FeedbackDraft> {
+        self.drafts
+            .values()
+            .flat_map(|by_thread| by_thread.values())
+    }
+
+    fn invalidate_detail_caches(&mut self) {
+        self.snippet_cache = None;
+        self.body_cache = None;
+    }
+
+    fn ensure_detail_cache(&mut self, client: &Client) {
+        let Some(selected) = self.selected_row.and_then(|i| self.rows.get(i)) else {
+            return;
+        };
+
+        let (path, start_line, end_line, head_sha) = match selected {
+            ListRow::Thread(item) => {
+                let line = item.thread.effective_line();
+                let start = item.thread.start_line.or(line);
+                (
+                    item.thread.path.as_str(),
+                    start,
+                    line,
+                    Some(item.head_sha.as_str()),
+                )
+            }
+            ListRow::ReviewComment { comment, .. } => (
+                comment.path.as_str(),
+                Some(comment.start_line),
+                Some(comment.line),
+                self.review_pr.as_ref().map(|p| p.head_sha.as_str()),
+            ),
+            ListRow::Header(_) => return,
+        };
+
+        let snippet_hit = self
+            .snippet_cache
+            .as_ref()
+            .is_some_and(|c| c.matches(path, start_line, end_line, head_sha));
+        if !snippet_hit {
+            let lines = load_code_snippet(client, path, start_line, end_line, head_sha);
+            self.snippet_cache = Some(SnippetCache {
+                path: path.to_owned(),
+                start_line,
+                end_line,
+                head_sha: head_sha.map(str::to_owned),
+                lines,
+            });
+        }
+
+        match selected {
+            ListRow::Thread(item) => {
+                let draft = self
+                    .drafts
+                    .get(&item.pr_number)
+                    .and_then(|m| m.get(&item.thread.id));
+                let comments_hash = hash_thread_comments(&item.thread.comments);
+                let body_hit = self
+                    .body_cache
+                    .as_ref()
+                    .is_some_and(|c| c.matches_thread(item, comments_hash, draft));
+                if !body_hit {
+                    let lines = render_thread_body_lines(item, draft);
+                    self.body_cache = Some(DetailBodyCache {
+                        key: DetailBodyKey::Thread {
+                            pr_number: item.pr_number,
+                            thread_id: item.thread.id.clone(),
+                            path: item.thread.path.clone(),
+                            comments_hash,
+                            reply_body: draft.and_then(|d| d.reply_body.clone()),
+                            reply_agent: draft.is_some_and(|d| d.reply_agent),
+                            resolve: draft.is_some_and(|d| d.resolve),
+                        },
+                        lines,
+                    });
+                }
+            }
+            ListRow::ReviewComment {
+                comment_index,
+                comment,
+            } => {
+                let body_hit = self
+                    .body_cache
+                    .as_ref()
+                    .is_some_and(|c| c.matches_review_comment(*comment_index, comment));
+                if !body_hit {
+                    let lines = render_review_comment_body_lines(*comment_index, comment);
+                    self.body_cache = Some(DetailBodyCache {
+                        key: DetailBodyKey::ReviewComment {
+                            comment_index: *comment_index,
+                            comment: comment.clone(),
+                        },
+                        lines,
+                    });
+                }
+            }
+            ListRow::Header(_) => {}
+        }
     }
 
     fn active_group(&self) -> Option<&IndexedGroup> {
@@ -156,7 +435,7 @@ impl AppState {
         index: FeedbackIndex,
         review_pr: Option<PullRequest>,
         review_comments: Vec<Comment>,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: DraftMap,
     ) {
         self.current_change_id = change_id;
         self.index = index;
@@ -166,15 +445,16 @@ impl AppState {
         self.list_scroll = 0;
         self.selected_row = None;
         self.focus = FocusTarget::Snippet;
+        self.invalidate_detail_caches();
         self.rebuild_rows(None);
     }
 
     fn sync_drafts(
         &mut self,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: Option<DraftMap>,
         review_comments: Option<Vec<Comment>>,
     ) -> bool {
-        let drafts_changed = drafts != self.drafts;
+        let drafts_changed = drafts.as_ref().is_some_and(|d| *d != self.drafts);
         let comments_changed = review_comments
             .as_ref()
             .is_some_and(|comments| *comments != self.review_comments);
@@ -185,7 +465,9 @@ impl AppState {
             Some(ListRow::Thread(t)) => Some(t.thread.id.clone()),
             _ => None,
         };
-        self.drafts = drafts;
+        if let Some(drafts) = drafts {
+            self.drafts = drafts;
+        }
         if let Some(comments) = review_comments {
             self.review_comments = comments;
         }
@@ -282,8 +564,7 @@ impl AppState {
                     FocusTarget::Resolve,
                 ];
                 if self
-                    .drafts
-                    .get(&(item.pr_number, item.thread.id.clone()))
+                    .draft_for(item.pr_number, &item.thread.id)
                     .is_some_and(FeedbackDraft::has_staged_work)
                 {
                     targets.push(FocusTarget::RemoveOrClear);
@@ -366,7 +647,7 @@ enum WatchReply {
         client: Option<Client>,
         review_ctx: Option<ReviewContext>,
         review_comments: Vec<Comment>,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: DraftMap,
         status: String,
     },
     Switched {
@@ -376,12 +657,12 @@ enum WatchReply {
         index: FeedbackIndex,
         review_ctx: Option<ReviewContext>,
         review_comments: Vec<Comment>,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: DraftMap,
         status: String,
     },
     DraftsSynced {
         generation: u64,
-        drafts: HashMap<(u64, String), FeedbackDraft>,
+        drafts: Option<DraftMap>,
         review_comments: Option<Vec<Comment>>,
     },
     Error {
@@ -403,6 +684,8 @@ struct WatchWorkerState {
     last_change_id: Option<String>,
     review_cache: HashMap<(u64, String), IndexedGroup>,
     stack_index: Option<FeedbackIndex>,
+    last_feedback_fingerprint: Option<FeedbackDirFingerprint>,
+    last_review_fingerprint: Option<Option<ReviewDraftFingerprint>>,
 }
 
 impl WatchWorkerState {
@@ -413,6 +696,23 @@ impl WatchWorkerState {
         let client = Client::for_workspace(&self.default_client.root, None)?;
         self.workspace_client = Some(client.clone());
         Ok(client)
+    }
+
+    fn reload_drafts_if_changed(&mut self) -> Option<DraftMap> {
+        let fp = feedback_dir_fingerprint(&self.feedback_dir);
+        if self.last_feedback_fingerprint.as_ref() == Some(&fp) {
+            return None;
+        }
+        let drafts = load_nested_draft_map(&self.feedback_dir);
+        self.last_feedback_fingerprint = Some(fp);
+        Some(drafts)
+    }
+
+    fn load_all_drafts_and_fingerprint(&mut self) -> DraftMap {
+        let fp = feedback_dir_fingerprint(&self.feedback_dir);
+        let drafts = load_nested_draft_map(&self.feedback_dir);
+        self.last_feedback_fingerprint = Some(fp);
+        drafts
     }
 
     fn handle_request(&mut self, request: WatchRequest, replies: &mpsc::Sender<WatchReply>) {
@@ -430,9 +730,10 @@ impl WatchWorkerState {
                         message: format!("Error: {err:#}"),
                     });
                 } else {
+                    let drafts = self.reload_drafts_if_changed();
                     let _ = replies.send(WatchReply::DraftsSynced {
                         generation,
-                        drafts: feedback::load_draft_map(&self.feedback_dir),
+                        drafts,
                         review_comments: None,
                     });
                 }
@@ -442,14 +743,26 @@ impl WatchWorkerState {
 
         let changed = self.last_change_id.as_deref() != Some(rev.change_id.as_str());
         if !changed && !force {
-            let drafts = feedback::load_draft_map(&self.feedback_dir);
-            let review_comments =
-                review_stack::review_entry_for_change(&self.state_dir, &rev.change_id).map(
-                    |entry| {
-                        let draft_dir = self.state_dir.join(&entry.draft_key);
-                        load_review_comments(&draft_dir, &entry.pr).unwrap_or_default()
-                    },
-                );
+            let drafts = self.reload_drafts_if_changed();
+            let review_entry =
+                review_stack::review_entry_for_change(&self.state_dir, &rev.change_id);
+            let review_fp = review_entry.as_ref().map(|entry| {
+                let draft_dir = self.state_dir.join(&entry.draft_key);
+                ReviewDraftFingerprint {
+                    file: file_fingerprint(&draft_dir.join("draft.json")),
+                    draft_dir,
+                }
+            });
+            let review_comments = if self.last_review_fingerprint.as_ref() == Some(&review_fp) {
+                None
+            } else {
+                let comments = review_entry.map(|entry| {
+                    let draft_dir = self.state_dir.join(&entry.draft_key);
+                    load_review_comments(&draft_dir, &entry.pr).unwrap_or_default()
+                });
+                self.last_review_fingerprint = Some(review_fp);
+                comments
+            };
             let _ = replies.send(WatchReply::DraftsSynced {
                 generation,
                 drafts,
@@ -458,8 +771,7 @@ impl WatchWorkerState {
             return;
         }
 
-        self.last_change_id = Some(rev.change_id.clone());
-        let drafts = feedback::load_draft_map(&self.feedback_dir);
+        let drafts = self.load_all_drafts_and_fingerprint();
 
         if let Some(entry) = review_stack::review_entry_for_change(&self.state_dir, &rev.change_id)
         {
@@ -474,12 +786,18 @@ impl WatchWorkerState {
                 draft_dir: self.state_dir.join(&entry.draft_key),
                 pr: entry.pr.clone(),
             };
+            let review_fp = Some(ReviewDraftFingerprint {
+                file: file_fingerprint(&ctx.draft_dir.join("draft.json")),
+                draft_dir: ctx.draft_dir.clone(),
+            });
             let review_comments = load_review_comments(&ctx.draft_dir, &ctx.pr).unwrap_or_default();
+            self.last_review_fingerprint = Some(review_fp);
             let cache_key = (entry.pr.number, entry.pr.head_sha.clone());
 
             if !force && let Some(cached_group) = self.review_cache.get(&cache_key).cloned() {
+                self.last_change_id = Some(rev.change_id.clone());
                 let index = FeedbackIndex {
-                    version: 1,
+                    version: feedback::INDEX_VERSION,
                     host: entry.pr.host.clone(),
                     repo: entry.pr.repo.clone(),
                     groups: vec![cached_group],
@@ -522,6 +840,7 @@ impl WatchWorkerState {
                 &entry.pr.head_sha,
             ) {
                 Ok(threads) => {
+                    self.last_change_id = Some(rev.change_id.clone());
                     let group = IndexedGroup {
                         bookmark: entry.pr.head_ref.clone(),
                         change_id: entry.change_id.clone(),
@@ -534,7 +853,7 @@ impl WatchWorkerState {
                     };
                     self.review_cache.insert(cache_key, group.clone());
                     let index = FeedbackIndex {
-                        version: 1,
+                        version: feedback::INDEX_VERSION,
                         host: entry.pr.host.clone(),
                         repo: entry.pr.repo.clone(),
                         groups: vec![group],
@@ -570,6 +889,7 @@ impl WatchWorkerState {
         }
 
         // Own-stack mode.
+        self.last_review_fingerprint = Some(None);
         let cached_hit = !force
             && self
                 .stack_index
@@ -577,6 +897,7 @@ impl WatchWorkerState {
                 .is_some_and(|idx| idx.groups.iter().any(|g| g.change_id == rev.change_id));
 
         if cached_hit && let Some(index) = self.stack_index.clone() {
+            self.last_change_id = Some(rev.change_id.clone());
             let status = match index.groups.iter().find(|g| g.change_id == rev.change_id) {
                 Some(group) => format!(
                     "Switched to PR #{} ({}).",
@@ -617,8 +938,9 @@ impl WatchWorkerState {
         };
 
         if !needs_fetch {
+            self.last_change_id = Some(rev.change_id.clone());
             let index = self.stack_index.clone().unwrap_or_else(|| FeedbackIndex {
-                version: 1,
+                version: feedback::INDEX_VERSION,
                 host: self.default_client.host.clone(),
                 repo: self.default_client.repo.clone(),
                 groups: Vec::new(),
@@ -669,6 +991,7 @@ impl WatchWorkerState {
 
         match feedback::fetch_stack_feedback(&ws_client, None, None) {
             Ok(index) => {
+                self.last_change_id = Some(rev.change_id.clone());
                 let _ = feedback::save_index(&self.feedback_dir, &index);
                 self.stack_index = Some(index.clone());
                 let status = if force {
@@ -716,6 +1039,10 @@ fn spawn_watch_worker(
     review_ctx: Option<&ReviewContext>,
 ) -> Option<WatchWorkerHandle> {
     let mut review_cache = HashMap::new();
+    let initial_review_fp = review_ctx.map(|ctx| ReviewDraftFingerprint {
+        file: file_fingerprint(&ctx.draft_dir.join("draft.json")),
+        draft_dir: ctx.draft_dir.clone(),
+    });
     let (workspace_client, stack_index) = if let Some(ctx) = review_ctx {
         if let Some(group) = initial_index.groups.first() {
             review_cache.insert((ctx.pr.number, ctx.pr.head_sha.clone()), group.clone());
@@ -725,6 +1052,7 @@ fn spawn_watch_worker(
         (Some(default_client.clone()), Some(initial_index.clone()))
     };
 
+    let initial_fb_fp = feedback_dir_fingerprint(&feedback_dir);
     let mut worker = WatchWorkerState {
         default_client,
         workspace_client,
@@ -733,6 +1061,8 @@ fn spawn_watch_worker(
         last_change_id: initial_change_id,
         review_cache,
         stack_index,
+        last_feedback_fingerprint: Some(initial_fb_fp),
+        last_review_fingerprint: Some(initial_review_fp),
     };
 
     let (requests, jobs) = mpsc::channel();
@@ -749,7 +1079,10 @@ fn spawn_watch_worker(
 }
 
 fn short_change_id(change_id: &str) -> &str {
-    &change_id[..change_id.len().min(8)]
+    match change_id.char_indices().nth(8) {
+        Some((idx, _)) => &change_id[..idx],
+        None => change_id,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -788,7 +1121,7 @@ pub fn run(
         }
         None => (None, Vec::new()),
     };
-    let drafts = feedback::load_draft_map(feedback_dir);
+    let drafts = load_nested_draft_map(feedback_dir);
     let mut app = AppState::new(
         initial_index,
         drafts,
@@ -812,7 +1145,7 @@ pub fn run(
         None
     };
     let mut watch_generation: u64 = 0;
-    let mut watch_busy = false;
+    let mut in_flight_generation: Option<u64> = None;
     let mut next_watch = Instant::now() + WATCH_INTERVAL;
 
     let mut screen = Some(Screen::enter().context("Cannot enter the feedback viewer")?);
@@ -851,7 +1184,7 @@ pub fn run(
                             }
                             review_ctx = next_ctx;
                             let empty_index = FeedbackIndex {
-                                version: 1,
+                                version: feedback::INDEX_VERSION,
                                 host: active_client.host.clone(),
                                 repo: active_client.repo.clone(),
                                 groups: Vec::new(),
@@ -877,8 +1210,10 @@ pub fn run(
                         drafts,
                         status,
                     }) => {
-                        watch_busy = false;
-                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if in_flight_generation == Some(generation) {
+                            in_flight_generation = None;
+                            next_watch = Instant::now() + WATCH_INTERVAL;
+                        }
                         if generation == watch_generation {
                             if let Some(next) = next_client {
                                 active_client = next;
@@ -900,8 +1235,10 @@ pub fn run(
                         drafts,
                         review_comments,
                     }) => {
-                        watch_busy = false;
-                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if in_flight_generation == Some(generation) {
+                            in_flight_generation = None;
+                            next_watch = Instant::now() + WATCH_INTERVAL;
+                        }
                         if generation == watch_generation
                             && app.sync_drafts(drafts, review_comments)
                         {
@@ -912,8 +1249,10 @@ pub fn run(
                         generation,
                         message,
                     }) => {
-                        watch_busy = false;
-                        next_watch = Instant::now() + WATCH_INTERVAL;
+                        if in_flight_generation == Some(generation) {
+                            in_flight_generation = None;
+                            next_watch = Instant::now() + WATCH_INTERVAL;
+                        }
                         if generation == watch_generation {
                             app.status = message;
                             dirty = true;
@@ -928,12 +1267,12 @@ pub fn run(
             }
             if disconnected {
                 watch_worker = None;
-                watch_busy = false;
+                in_flight_generation = None;
             }
         }
 
         if let Some(worker) = watch_worker.as_ref()
-            && !watch_busy
+            && in_flight_generation.is_none()
             && Instant::now() >= next_watch
         {
             if worker
@@ -943,7 +1282,7 @@ pub fn run(
                 })
                 .is_ok()
             {
-                watch_busy = true;
+                in_flight_generation = Some(watch_generation);
             } else {
                 watch_worker = None;
             }
@@ -1003,10 +1342,11 @@ pub fn run(
                     })
                     .is_ok()
                 {
-                    watch_busy = true;
+                    in_flight_generation = Some(watch_generation);
                     app.status = "Refreshing from GitHub…".into();
                 } else {
                     watch_worker = None;
+                    in_flight_generation = None;
                 }
                 dirty = true;
                 continue;
@@ -1184,6 +1524,20 @@ fn handle_click(
     }
 }
 
+fn resolve_comment_index(
+    comments: &[Comment],
+    comment_index: usize,
+    expected: &Comment,
+) -> Result<usize> {
+    if comments.get(comment_index) == Some(expected) {
+        return Ok(comment_index);
+    }
+    comments
+        .iter()
+        .position(|c| c == expected)
+        .context("Staged comment no longer exists; refresh and try again")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_action(
     client: &Client,
@@ -1204,7 +1558,7 @@ fn execute_action(
                     &ctx.pr.head_sha,
                 )?;
                 FeedbackIndex {
-                    version: 1,
+                    version: feedback::INDEX_VERSION,
                     host: ctx.pr.host.clone(),
                     repo: ctx.pr.repo.clone(),
                     groups: vec![feedback::IndexedGroup {
@@ -1223,11 +1577,12 @@ fn execute_action(
             };
             feedback::save_index(feedback_dir, &refreshed)?;
             app.index = refreshed;
-            app.drafts = feedback::load_draft_map(feedback_dir);
+            app.drafts = load_nested_draft_map(feedback_dir);
             if let Some(ctx) = review_ctx {
                 app.review_comments =
                     load_review_comments(&ctx.draft_dir, &ctx.pr).unwrap_or_default();
             }
+            app.invalidate_detail_caches();
             app.rebuild_rows(None);
             Ok("Refreshed from GitHub.".into())
         }
@@ -1245,6 +1600,9 @@ fn execute_action(
                     line,
                     checkout,
                 )?;
+                if checkout {
+                    app.invalidate_detail_caches();
+                }
                 let loc = match line {
                     Some(l) => format!("{}:{l}", item.thread.path),
                     None => item.thread.path.clone(),
@@ -1267,10 +1625,6 @@ fn execute_action(
         },
         PendingAction::EditOrReply => match app.selected().cloned() {
             Some(ListRow::Thread(item)) => {
-                let existing_draft = app.drafts.get(&(item.pr_number, item.thread.id.clone()));
-                let existing = existing_draft.and_then(|d| d.reply_body.as_deref());
-                let existing_agent = existing_draft.is_some_and(|d| d.reply_agent);
-                let template = feedback::reply_template(&item.thread, existing);
                 let store = feedback::open_thread_store(
                     feedback_dir,
                     &app.index.host,
@@ -1278,22 +1632,29 @@ fn execute_action(
                     item.pr_number,
                     &item.thread.id,
                 )?;
+                let existing_draft = feedback::load_draft(&store)?;
+                if let Some(ref draft) = existing_draft {
+                    draft.editable()?;
+                }
+                let existing = existing_draft
+                    .as_ref()
+                    .and_then(|d| d.reply_body.as_deref());
+                let existing_agent = existing_draft.as_ref().is_some_and(|d| d.reply_agent);
+                let template = feedback::reply_template(&item.thread, existing);
                 let edited = edit_fn(&store, &template, "reply")?;
-                drop(store);
                 let cleaned = review_summary(&edited);
                 if cleaned.trim().is_empty() {
                     return Ok("Blank reply: cancelled.".into());
                 }
-                let draft = feedback::stage_reply(
-                    feedback_dir,
+                let draft = feedback::stage_reply_in_store(
+                    &store,
                     &app.index.host,
                     &app.index.repo,
                     &item.thread,
                     &cleaned,
                     existing_agent,
                 )?;
-                app.drafts
-                    .insert((item.pr_number, item.thread.id.clone()), draft);
+                app.insert_draft(draft);
                 app.clamp_focus();
                 Ok(format!(
                     "Saved local reply for PR #{} ({}). Publish via Ctrl-Shift-X.",
@@ -1310,25 +1671,24 @@ fn execute_action(
                 let store = Store::at(&ctx.draft_dir)?;
                 let mut draft = store.load()?.context("Review draft missing")?;
                 draft.editable()?;
+                let resolved_index =
+                    resolve_comment_index(&draft.comments, comment_index, &comment)?;
                 let edited = edit_fn(&store, &comment.body, "comment")?;
                 if edited.trim().is_empty() {
                     return Ok("Blank comment: edit cancelled.".into());
                 }
-                if let Some(slot) = draft.comments.get_mut(comment_index) {
-                    slot.body = edited.trim().to_owned();
-                }
+                draft.comments[resolved_index].body = edited.trim().to_owned();
                 store.save(&draft)?;
                 app.review_comments = draft.comments;
                 app.rebuild_rows(None);
-                Ok(format!("Updated staged comment #{}.", comment_index + 1))
+                Ok(format!("Updated staged comment #{}.", resolved_index + 1))
             }
             _ => Ok("Nothing selected.".into()),
         },
         PendingAction::ToggleResolve => match app.selected().cloned() {
             Some(ListRow::Thread(item)) => {
                 let current = app
-                    .drafts
-                    .get(&(item.pr_number, item.thread.id.clone()))
+                    .draft_for(item.pr_number, &item.thread.id)
                     .is_some_and(|d| d.resolve);
                 let next = !current;
                 let updated = feedback::set_resolve(
@@ -1339,13 +1699,8 @@ fn execute_action(
                     next,
                 )?;
                 match updated {
-                    Some(d) => {
-                        app.drafts
-                            .insert((item.pr_number, item.thread.id.clone()), d);
-                    }
-                    None => {
-                        app.drafts.remove(&(item.pr_number, item.thread.id.clone()));
-                    }
+                    Some(d) => app.insert_draft(d),
+                    None => app.remove_draft(item.pr_number, &item.thread.id),
                 }
                 app.clamp_focus();
                 Ok(if next {
@@ -1364,7 +1719,7 @@ fn execute_action(
                     &app.index.repo,
                     &item.thread,
                 )?;
-                app.drafts.remove(&(item.pr_number, item.thread.id.clone()));
+                app.remove_draft(item.pr_number, &item.thread.id);
                 app.clamp_focus();
                 Ok(if cleared {
                     "Cleared staged reply and resolve flag.".into()
@@ -1372,22 +1727,23 @@ fn execute_action(
                     "No staged changes on this thread.".into()
                 })
             }
-            Some(ListRow::ReviewComment { comment_index, .. }) => {
+            Some(ListRow::ReviewComment {
+                comment_index,
+                comment,
+            }) => {
                 let Some(ctx) = review_ctx else {
                     return Ok("Not in review mode.".into());
                 };
                 let store = Store::at(&ctx.draft_dir)?;
                 let mut draft = store.load()?.context("Review draft missing")?;
                 draft.editable()?;
-                if comment_index < draft.comments.len() {
-                    draft.comments.remove(comment_index);
-                    store.save(&draft)?;
-                    app.review_comments = draft.comments;
-                    app.rebuild_rows(None);
-                    Ok(format!("Removed staged comment #{}.", comment_index + 1))
-                } else {
-                    Ok("Comment index out of range.".into())
-                }
+                let resolved_index =
+                    resolve_comment_index(&draft.comments, comment_index, &comment)?;
+                draft.comments.remove(resolved_index);
+                store.save(&draft)?;
+                app.review_comments = draft.comments;
+                app.rebuild_rows(None);
+                Ok(format!("Removed staged comment #{}.", resolved_index + 1))
             }
             _ => Ok("Nothing selected.".into()),
         },
@@ -1408,16 +1764,8 @@ fn load_review_comments(draft_dir: &Path, pr: &PullRequest) -> Result<Vec<Commen
 }
 
 fn build_title_bar(app: &AppState, title_area: Rect) -> (Line<'static>, Option<HitRegion>) {
-    let staged_replies = app
-        .drafts
-        .values()
-        .filter(|d| {
-            d.reply_body
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty())
-        })
-        .count();
-    let staged_resolves = app.drafts.values().filter(|d| d.resolve).count();
+    let staged_replies = app.all_drafts().filter(|d| d.has_reply()).count();
+    let staged_resolves = app.all_drafts().filter(|d| d.resolve).count();
     let bold = Style::default().add_modifier(Modifier::BOLD);
 
     let pr_title = if let Some(ref pr) = app.review_pr {
@@ -1660,10 +2008,8 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
                 });
             }
             ListRow::Thread(item) => {
-                let draft = app.drafts.get(&(item.pr_number, item.thread.id.clone()));
-                let has_reply = draft
-                    .and_then(|d| d.reply_body.as_deref())
-                    .is_some_and(|b| !b.trim().is_empty());
+                let draft = app.draft_for(item.pr_number, &item.thread.id);
+                let has_reply = draft.is_some_and(FeedbackDraft::has_reply);
                 let staged_resolve = draft.is_some_and(|d| d.resolve);
 
                 let btn_label = if staged_resolve {
@@ -1743,10 +2089,125 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
     }
 }
 
+fn render_thread_body_lines(
+    item: &IndexedThread,
+    draft: Option<&FeedbackDraft>,
+) -> Vec<Line<'static>> {
+    let file_ext = Path::new(&item.thread.path)
+        .extension()
+        .and_then(|e| e.to_str());
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    for comment in &item.thread.comments {
+        body_lines.push(Line::from(vec![
+            Span::styled(
+                format!("@{}", comment.author),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}", comment.created_at),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+        body_lines.extend(render_markdown(
+            &comment.body,
+            "  ",
+            Style::default(),
+            file_ext,
+        ));
+        body_lines.push(Line::from(""));
+    }
+    if let Some(draft) = draft {
+        if draft.has_reply()
+            && let Some(reply) = draft.reply_body.as_deref()
+        {
+            let mut header_spans = vec![Span::styled(
+                "Staged Reply (local draft)",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            if draft.reply_agent {
+                header_spans.push(Span::styled(
+                    " [agent]",
+                    Style::default()
+                        .fg(Color::Magenta)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            header_spans.push(Span::styled(
+                ":",
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            body_lines.push(Line::from(header_spans));
+            body_lines.extend(render_markdown(
+                reply,
+                "  ",
+                Style::default().fg(Color::Green),
+                file_ext,
+            ));
+            body_lines.push(Line::from(""));
+        }
+        if draft.resolve {
+            body_lines.push(Line::styled(
+                "✓ Marked to resolve on publish (Ctrl-Shift-X).",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+    }
+    body_lines
+}
+
+fn render_review_comment_body_lines(comment_index: usize, comment: &Comment) -> Vec<Line<'static>> {
+    let file_ext = Path::new(&comment.path)
+        .extension()
+        .and_then(|e| e.to_str());
+    let mut body_lines: Vec<Line<'static>> = Vec::new();
+    let mut header_spans = vec![Span::styled(
+        format!(
+            "Staged Review Comment #{} ({}:{}–{})",
+            comment_index + 1,
+            comment.path,
+            comment.start_line,
+            comment.line
+        ),
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if comment.agent {
+        header_spans.push(Span::styled(
+            " [agent]",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    header_spans.push(Span::styled(
+        ":",
+        Style::default()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+    ));
+    body_lines.push(Line::from(header_spans));
+    body_lines.extend(render_markdown(
+        &comment.body,
+        "  ",
+        Style::default(),
+        file_ext,
+    ));
+    body_lines
+}
+
 fn draw_detail(
     frame: &mut Frame,
     client: &Client,
-    app: &AppState,
+    app: &mut AppState,
     area: Rect,
     hit_regions: &mut Vec<HitRegion>,
 ) {
@@ -1758,39 +2219,40 @@ fn draw_detail(
         return;
     }
 
-    let Some(selected) = app.selected() else {
+    if app.selected().is_none() {
         frame.render_widget(
             Paragraph::new("Select a thread to inspect code and comments.")
                 .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
         return;
+    }
+
+    app.ensure_detail_cache(client);
+
+    let Some(selected) = app.selected() else {
+        return;
     };
 
-    let (path, start_line, end_line, head_sha) = match selected {
-        ListRow::Thread(item) => {
-            let line = item.thread.effective_line();
-            let start = item.thread.start_line.or(line);
-            (
-                item.thread.path.as_str(),
-                start,
-                line,
-                Some(item.head_sha.as_str()),
-            )
-        }
-        ListRow::ReviewComment { comment, .. } => (
-            comment.path.as_str(),
-            Some(comment.start_line),
-            Some(comment.line),
-            app.review_pr.as_ref().map(|p| p.head_sha.as_str()),
-        ),
+    let (path, end_line) = match selected {
+        ListRow::Thread(item) => (item.thread.path.as_str(), item.thread.effective_line()),
+        ListRow::ReviewComment { comment, .. } => (comment.path.as_str(), Some(comment.line)),
         ListRow::Header(_) => return,
     };
 
-    let snippet_lines = load_code_snippet(client, path, start_line, end_line, head_sha);
-    let snippet_box_height = (snippet_lines.len() as u16 + 2)
-        .min(inner.height / 2)
-        .max(3);
+    let snippet_lines = app
+        .snippet_cache
+        .as_ref()
+        .map(|c| c.lines.as_slice())
+        .unwrap_or(&[]);
+    let max_snippet_height = (inner.height / 2)
+        .max(3)
+        .min(inner.height.saturating_sub(2));
+    let snippet_box_height = u16::try_from(snippet_lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(2)
+        .min(max_snippet_height)
+        .max(3.min(max_snippet_height));
 
     let [snippet_area, actions_area, comments_area] = Layout::vertical([
         Constraint::Length(snippet_box_height),
@@ -1874,115 +2336,12 @@ fn draw_detail(
     // 2. Action bar (keyboard-focusable via Tab/h/l + Space, and clickable).
     draw_action_bar(frame, app, selected, actions_area, hit_regions);
 
-    // 3. Thread comments / staged reply / review comment body (rendered as Markdown preview).
-    let file_ext = Path::new(path).extension().and_then(|e| e.to_str());
-    let mut body_lines: Vec<Line> = Vec::new();
-    match selected {
-        ListRow::Thread(item) => {
-            for comment in &item.thread.comments {
-                body_lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("@{}", comment.author),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  {}", comment.created_at),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-                body_lines.extend(render_markdown(
-                    &comment.body,
-                    "  ",
-                    Style::default(),
-                    file_ext,
-                ));
-                body_lines.push(Line::from(""));
-            }
-            if let Some(draft) = app.drafts.get(&(item.pr_number, item.thread.id.clone())) {
-                if let Some(reply) = draft.reply_body.as_deref()
-                    && !reply.trim().is_empty()
-                {
-                    let mut header_spans = vec![Span::styled(
-                        "Staged Reply (local draft)",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    )];
-                    if draft.reply_agent {
-                        header_spans.push(Span::styled(
-                            " [agent]",
-                            Style::default()
-                                .fg(Color::Magenta)
-                                .add_modifier(Modifier::BOLD),
-                        ));
-                    }
-                    header_spans.push(Span::styled(
-                        ":",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                    body_lines.push(Line::from(header_spans));
-                    body_lines.extend(render_markdown(
-                        reply,
-                        "  ",
-                        Style::default().fg(Color::Green),
-                        file_ext,
-                    ));
-                    body_lines.push(Line::from(""));
-                }
-                if draft.resolve {
-                    body_lines.push(Line::styled(
-                        "✓ Marked to resolve on publish (Ctrl-Shift-X).",
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
-            }
-        }
-        ListRow::ReviewComment {
-            comment_index,
-            comment,
-        } => {
-            let mut header_spans = vec![Span::styled(
-                format!(
-                    "Staged Review Comment #{} ({}:{}–{})",
-                    comment_index + 1,
-                    comment.path,
-                    comment.start_line,
-                    comment.line
-                ),
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            )];
-            if comment.agent {
-                header_spans.push(Span::styled(
-                    " [agent]",
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            header_spans.push(Span::styled(
-                ":",
-                Style::default()
-                    .fg(Color::Yellow)
-                    .add_modifier(Modifier::BOLD),
-            ));
-            body_lines.push(Line::from(header_spans));
-            body_lines.extend(render_markdown(
-                &comment.body,
-                "  ",
-                Style::default(),
-                file_ext,
-            ));
-        }
-        ListRow::Header(_) => {}
-    }
+    // 3. Thread comments / staged reply / review comment body (cached Markdown preview).
+    let body_lines = app
+        .body_cache
+        .as_ref()
+        .map(|c| c.lines.clone())
+        .unwrap_or_default();
 
     frame.render_widget(
         Paragraph::new(Text::from(body_lines))
@@ -1999,10 +2358,13 @@ fn draw_action_bar(
     area: Rect,
     hit_regions: &mut Vec<HitRegion>,
 ) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
     let mut buttons: Vec<(&str, FocusTarget, PendingAction, Color)> = Vec::new();
     match selected {
         ListRow::Thread(item) => {
-            let draft = app.drafts.get(&(item.pr_number, item.thread.id.clone()));
+            let draft = app.draft_for(item.pr_number, &item.thread.id);
             let staged_resolve = draft.is_some_and(|d| d.resolve);
             let has_staged = draft.is_some_and(FeedbackDraft::has_staged_work);
             buttons.push((
@@ -2137,181 +2499,6 @@ fn load_code_snippet(
         .collect()
 }
 
-/// Lightweight, dependency-free syntax highlighting for common languages.
-pub(crate) fn highlight_code_line(line: &str, ext: &str) -> Vec<Span<'static>> {
-    let clean = plain_status(line);
-    let trimmed = clean.trim_start();
-    let hash_comments = matches!(ext, "py" | "sh" | "zsh" | "bash" | "toml" | "yaml" | "yml");
-    let slash_comments = matches!(
-        ext,
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "h" | "cpp" | "cc" | "java" | "swift"
-    );
-
-    if (slash_comments
-        && (trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*')))
-        || (hash_comments && trimmed.starts_with('#'))
-        || (ext == "sql" && trimmed.starts_with("--"))
-    {
-        return vec![Span::styled(clean, Style::default().fg(Color::DarkGray))];
-    }
-
-    let keywords: &[&str] = match ext {
-        "rs" => &[
-            "fn", "let", "mut", "pub", "struct", "enum", "impl", "trait", "for", "in", "if",
-            "else", "match", "return", "use", "mod", "const", "static", "async", "await", "where",
-            "type", "Self", "self", "true", "false", "while", "loop", "break", "continue",
-        ],
-        "ts" | "tsx" | "js" | "jsx" => &[
-            "function",
-            "const",
-            "let",
-            "var",
-            "return",
-            "if",
-            "else",
-            "for",
-            "while",
-            "import",
-            "export",
-            "from",
-            "type",
-            "interface",
-            "class",
-            "async",
-            "await",
-            "new",
-            "true",
-            "false",
-            "null",
-            "undefined",
-            "switch",
-            "case",
-            "try",
-            "catch",
-            "throw",
-        ],
-        "py" => &[
-            "def", "class", "return", "if", "elif", "else", "for", "in", "while", "import", "from",
-            "as", "with", "try", "except", "raise", "pass", "None", "True", "False", "async",
-            "await", "and", "or", "not",
-        ],
-        "go" => &[
-            "func",
-            "var",
-            "const",
-            "type",
-            "struct",
-            "interface",
-            "if",
-            "else",
-            "for",
-            "range",
-            "return",
-            "package",
-            "import",
-            "defer",
-            "go",
-            "select",
-            "case",
-            "switch",
-            "true",
-            "false",
-            "nil",
-        ],
-        "sh" | "zsh" | "bash" => &[
-            "if", "then", "else", "elif", "fi", "for", "in", "do", "done", "case", "esac", "local",
-            "export", "return", "function",
-        ],
-        _ => &[],
-    };
-
-    let mut spans = Vec::new();
-    let chars: Vec<char> = clean.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        // Inline comment
-        if slash_comments && i + 1 < chars.len() && chars[i] == '/' && chars[i + 1] == '/' {
-            let rest: String = chars[i..].iter().collect();
-            spans.push(Span::styled(rest, Style::default().fg(Color::DarkGray)));
-            break;
-        }
-        if hash_comments && chars[i] == '#' {
-            let rest: String = chars[i..].iter().collect();
-            spans.push(Span::styled(rest, Style::default().fg(Color::DarkGray)));
-            break;
-        }
-        // String literal
-        if chars[i] == '"' || chars[i] == '\'' || chars[i] == '`' {
-            let quote = chars[i];
-            let start = i;
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    i += 2;
-                    continue;
-                }
-                if chars[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            let text: String = chars[start..i].iter().collect();
-            spans.push(Span::styled(text, Style::default().fg(Color::Green)));
-            continue;
-        }
-        // Number literal
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '.')
-            {
-                i += 1;
-            }
-            let text: String = chars[start..i].iter().collect();
-            spans.push(Span::styled(text, Style::default().fg(Color::Yellow)));
-            continue;
-        }
-        // Identifier or keyword
-        if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let word: String = chars[start..i].iter().collect();
-            let style = if keywords.contains(&word.as_str()) {
-                Style::default()
-                    .fg(Color::Magenta)
-                    .add_modifier(Modifier::BOLD)
-            } else if word.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                Style::default().fg(Color::Cyan)
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(word, style));
-            continue;
-        }
-        // Other punctuation/whitespace
-        let start = i;
-        i += 1;
-        while i < chars.len()
-            && !chars[i].is_ascii_alphanumeric()
-            && chars[i] != '_'
-            && chars[i] != '"'
-            && chars[i] != '\''
-            && chars[i] != '`'
-            && !(slash_comments && chars[i] == '/')
-            && !(hash_comments && chars[i] == '#')
-        {
-            i += 1;
-        }
-        let text: String = chars[start..i].iter().collect();
-        spans.push(Span::raw(text));
-    }
-
-    spans
-}
-
 fn compact_preview(body: &str, max_chars: usize) -> String {
     let first_line = body
         .lines()
@@ -2327,7 +2514,7 @@ fn compact_preview(body: &str, max_chars: usize) -> String {
 }
 
 pub fn print_plain_summary(index: &FeedbackIndex, feedback_dir: &Path, include_all: bool) {
-    let drafts = feedback::load_draft_map(feedback_dir);
+    let drafts = load_nested_draft_map(feedback_dir);
     let visible = feedback::visible_threads(index, include_all);
     if visible.is_empty() {
         println!("No unresolved review threads found.");
@@ -2371,12 +2558,11 @@ pub fn print_plain_summary(index: &FeedbackIndex, feedback_dir: &Path, include_a
         if item.thread.is_resolved {
             tags.push("[resolved]");
         }
-        if let Some(draft) = drafts.get(&(item.pr_number, item.thread.id.clone())) {
-            if draft
-                .reply_body
-                .as_deref()
-                .is_some_and(|b| !b.trim().is_empty())
-            {
+        if let Some(draft) = drafts
+            .get(&item.pr_number)
+            .and_then(|by_thread| by_thread.get(&item.thread.id))
+        {
+            if draft.has_reply() {
                 if draft.reply_agent {
                     tags.push("[agent reply staged]");
                 } else {
@@ -2407,7 +2593,7 @@ mod tests {
 
     fn sample_index() -> FeedbackIndex {
         FeedbackIndex {
-            version: 1,
+            version: feedback::INDEX_VERSION,
             host: "github.com".into(),
             repo: "org/repo".into(),
             groups: vec![IndexedGroup {

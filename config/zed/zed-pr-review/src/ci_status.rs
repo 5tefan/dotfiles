@@ -6,11 +6,10 @@
 //! auth, rate limits, malformed responses, and local I/O failures are swallowed
 //! so the interactive `jj l` TUI is never stalled or disrupted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -20,12 +19,14 @@ use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
 use crate::github::{self, Client, PollBackoff};
+use crate::jj::{is_valid_sha, jj_readonly};
 use crate::model::PrLink;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_COMMITS_PER_QUERY: usize = 25;
 const MAX_LOG_LINES: usize = 200;
 const MAX_LOG_BYTES: usize = 16 * 1024;
+const MAX_CACHE_ENTRIES: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CiBadge {
@@ -124,8 +125,8 @@ struct WorkerState {
     client: Option<Client>,
     visible_commits: Vec<String>,
     last_polled_pushed: BTreeSet<String>,
-    badge_cache: HashMap<(String, String), CommitCiState>,
-    pr_cache: HashMap<(String, String), u64>,
+    badge_cache: HashMap<String, CommitCiState>,
+    pr_cache: HashMap<String, u64>,
     synced_workspaces: HashMap<String, SyncFingerprint>,
     last_sent: CiSnapshot,
     last_poll: Option<Instant>,
@@ -157,21 +158,35 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
             Some(last) => interval.saturating_sub(last.elapsed()),
         };
         let mut commits_updated = false;
+        let mut timed_out = false;
         match jobs.recv_timeout(timeout) {
             Ok(CiRequest::UpdateCommits(commits)) => {
-                state.visible_commits = commits;
-                commits_updated = true;
+                if commits != state.visible_commits {
+                    state.visible_commits = commits;
+                    commits_updated = true;
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         // Coalesce bursts of `jj l` refreshes into the latest visible commit list.
         while let Ok(CiRequest::UpdateCommits(commits)) = jobs.try_recv() {
-            state.visible_commits = commits;
-            commits_updated = true;
+            if commits != state.visible_commits {
+                state.visible_commits = commits;
+                commits_updated = true;
+            }
         }
 
         if state.visible_commits.is_empty() {
+            continue;
+        }
+
+        let due = state
+            .last_poll
+            .is_none_or(|last| last.elapsed() >= state.backoff.interval());
+        if !commits_updated && !timed_out && !due {
             continue;
         }
 
@@ -187,13 +202,10 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
             .collect();
 
         // Emit any already-cached badges immediately when visible commits change.
-        if commits_updated {
-            send_visible_badges(&mut state, &pushed_visible, &results);
+        if commits_updated && !send_visible_badges(&mut state, &pushed_visible, &results) {
+            break;
         }
 
-        let due = state
-            .last_poll
-            .is_none_or(|last| last.elapsed() >= state.backoff.interval());
         let pushed_changed = pushed_visible != state.last_polled_pushed;
         if !due && !(pushed_changed && !state.backoff.is_backed_off()) {
             continue;
@@ -203,7 +215,9 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
         state.last_polled_pushed = pushed_visible.clone();
 
         if pushed_visible.is_empty() {
-            send_visible_badges(&mut state, &pushed_visible, &results);
+            if !send_visible_badges(&mut state, &pushed_visible, &results) {
+                break;
+            }
             continue;
         }
 
@@ -223,21 +237,30 @@ fn run_worker(root: &Path, jobs: mpsc::Receiver<CiRequest>, results: mpsc::Sende
         };
 
         let shas: Vec<String> = pushed_visible.iter().cloned().collect();
-        let fetched = github::with_background_deadlines(|| {
-            fetch_commits_ci(&client, &shas, &mut state.pr_cache)
-        });
+        let fetched =
+            github::with_background_deadlines(|| fetch_commits_ci(&client, &shas, &state.pr_cache));
         match fetched {
             Ok((states, remaining)) => {
                 state.backoff.record_success(remaining);
                 for ci_state in states {
                     if let Some(pr) = ci_state.pr_number {
-                        state
-                            .pr_cache
-                            .insert((client.repo.clone(), ci_state.commit_sha.clone()), pr);
+                        state.pr_cache.insert(ci_state.commit_sha.clone(), pr);
                     }
                     state
                         .badge_cache
-                        .insert((client.repo.clone(), ci_state.commit_sha.clone()), ci_state);
+                        .insert(ci_state.commit_sha.clone(), ci_state);
+                }
+                if state.badge_cache.len() > MAX_CACHE_ENTRIES
+                    || state.pr_cache.len() > MAX_CACHE_ENTRIES
+                {
+                    let visible_set: HashSet<&str> =
+                        state.visible_commits.iter().map(String::as_str).collect();
+                    state.badge_cache.retain(|sha, _| {
+                        remote_shas.contains(sha) || visible_set.contains(sha.as_str())
+                    });
+                    state.pr_cache.retain(|sha, _| {
+                        remote_shas.contains(sha) || visible_set.contains(sha.as_str())
+                    });
                 }
                 if !send_visible_badges(&mut state, &pushed_visible, &results) {
                     break;
@@ -259,15 +282,13 @@ fn send_visible_badges(
     results: &mpsc::Sender<CiSnapshot>,
 ) -> bool {
     let mut snapshot = CiSnapshot::default();
-    if let Some(client) = &state.client {
-        for sha in pushed_visible {
-            if let Some(ci) = state.badge_cache.get(&(client.repo.clone(), sha.clone())) {
-                if let Some(badge) = ci.badge {
-                    snapshot.badges.insert(sha.clone(), badge);
-                }
-                if let Some(pr) = &ci.open_pr {
-                    snapshot.pr_links.insert(sha.clone(), pr.clone());
-                }
+    for sha in pushed_visible {
+        if let Some(ci) = state.badge_cache.get(sha.as_str()) {
+            if let Some(badge) = ci.badge {
+                snapshot.badges.insert(sha.clone(), badge);
+            }
+            if let Some(pr) = &ci.open_pr {
+                snapshot.pr_links.insert(sha.clone(), pr.clone());
             }
         }
     }
@@ -339,13 +360,6 @@ pub fn aggregate_badge(checks: &[CheckInfo]) -> Option<CiBadge> {
 
 // ────────────────── GitHub GraphQL Polling ──────────────────
 
-fn is_valid_sha(sha: &str) -> bool {
-    sha.len() == 40
-        && sha
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn split_owner_repo(repo: &str) -> Result<(&str, &str)> {
     let mut parts = repo.split('/');
     let owner = parts.next().filter(|s| !s.is_empty());
@@ -359,14 +373,14 @@ fn split_owner_repo(repo: &str) -> Result<(&str, &str)> {
 fn fetch_commits_ci(
     client: &Client,
     shas: &[String],
-    pr_cache: &mut HashMap<(String, String), u64>,
+    pr_cache: &HashMap<String, u64>,
 ) -> Result<(Vec<CommitCiState>, Option<u64>)> {
     let (owner, name) = split_owner_repo(&client.repo)?;
     let mut all_states = Vec::new();
     let mut min_remaining: Option<u64> = None;
 
     for chunk in shas.chunks(MAX_COMMITS_PER_QUERY) {
-        let query = build_rollup_query(chunk, &client.repo, pr_cache);
+        let query = build_rollup_query(chunk, pr_cache);
         let response = client.graphql(&query, &json!({ "owner": owner, "name": name }))?;
         let (rate_limited, remaining) = github::graphql_rate_limit_status(&response);
         if rate_limited {
@@ -407,17 +421,13 @@ fn fetch_commits_ci(
     Ok((all_states, min_remaining))
 }
 
-fn build_rollup_query(
-    shas: &[String],
-    repo: &str,
-    pr_cache: &HashMap<(String, String), u64>,
-) -> String {
+fn build_rollup_query(shas: &[String], pr_cache: &HashMap<String, u64>) -> String {
     let mut query = String::from(
         "query($owner: String!, $name: String!) { rateLimit { remaining } repository(owner: $owner, name: $name) {",
     );
     for (idx, sha) in shas.iter().enumerate() {
         let is_req_field = pr_cache
-            .get(&(repo.to_owned(), sha.clone()))
+            .get(sha.as_str())
             .map(|pr| format!(" isRequired(pullRequestNumber: {pr})"))
             .unwrap_or_default();
         query.push_str(&format!(
@@ -618,7 +628,10 @@ pub fn apply_required_response(
                 .and_then(Value::as_str);
             let req = node.get("isRequired").and_then(Value::as_bool);
             if let (Some(name), Some(req)) = (name, req) {
-                required_map.insert(name, req);
+                required_map
+                    .entry(name)
+                    .and_modify(|v| *v |= req)
+                    .or_insert(req);
             }
         }
         if let Some(state) = states.get_mut(*state_idx) {
@@ -751,12 +764,21 @@ pub fn filter_job_logs(raw_logs: &str) -> FilteredLog {
 }
 
 fn cap_log_output(lines: &[&str]) -> String {
-    let mut start = lines.len().saturating_sub(MAX_LOG_LINES);
-    let mut joined = lines[start..].join("\n");
-    while joined.len() > MAX_LOG_BYTES && start + 1 < lines.len() {
-        start += 1;
-        joined = lines[start..].join("\n");
+    if lines.is_empty() {
+        return String::new();
     }
+    let min_start = lines.len().saturating_sub(MAX_LOG_LINES);
+    let mut start = lines.len() - 1;
+    let mut total_bytes = lines[start].len();
+    while start > min_start {
+        let next_len = lines[start - 1].len() + 1;
+        if total_bytes + next_len > MAX_LOG_BYTES {
+            break;
+        }
+        start -= 1;
+        total_bytes += next_len;
+    }
+    let mut joined = lines[start..].join("\n");
     if joined.len() > MAX_LOG_BYTES {
         let mut cut = joined.len() - MAX_LOG_BYTES;
         while !joined.is_char_boundary(cut) {
@@ -807,29 +829,6 @@ pub fn format_ci_passing_md(commit_sha: &str) -> String {
 }
 
 // ────────────────── Read-Only jj Helpers & Workspace Sync ──────────────────
-
-fn jj_readonly(root: &Path) -> Command {
-    let mut command = Command::new("jj");
-    for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(name);
-        }
-    }
-    command
-        .current_dir(root)
-        .env("JJ_PAGER", "cat")
-        .env("PAGER", "cat")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args([
-            "--no-pager",
-            "--color=never",
-            "--ignore-working-copy",
-            "--at-operation=@",
-        ]);
-    command
-}
 
 fn list_remote_bookmark_commits(root: &Path) -> Result<BTreeSet<String>> {
     let template = r#"if(remote && remote != "git" && present && normal_target, normal_target.commit_id() ++ "\n")"#;
@@ -1010,11 +1009,7 @@ fn sync_all_workspaces(
         let Some(commit_sha) = target_sha else {
             continue;
         };
-        let Some(ci_state) = state
-            .badge_cache
-            .get(&(client.repo.clone(), commit_sha.clone()))
-            .cloned()
-        else {
+        let Some(ci_state) = state.badge_cache.get(commit_sha.as_str()).cloned() else {
             continue;
         };
 
@@ -1036,19 +1031,31 @@ fn sync_all_workspaces(
                 continue;
             }
 
+            let mut all_logs_fetched = true;
             let mut reports = Vec::with_capacity(failing_checks.len());
             for check in failing_checks {
-                let filtered = check.job_id.and_then(|job_id| {
-                    if let Some(cached) = fetched_logs.get(&job_id) {
-                        return Some(cached.clone());
+                let filtered = match check.job_id {
+                    Some(job_id) => {
+                        let log = if let Some(cached) = fetched_logs.get(&job_id) {
+                            Some(cached.clone())
+                        } else {
+                            let endpoint =
+                                format!("repos/{}/actions/jobs/{job_id}/logs", client.repo);
+                            github::with_background_deadlines(|| client.get_text(&endpoint))
+                                .ok()
+                                .map(|raw| {
+                                    let parsed = filter_job_logs(&raw);
+                                    fetched_logs.insert(job_id, parsed.clone());
+                                    parsed
+                                })
+                        };
+                        if log.is_none() {
+                            all_logs_fetched = false;
+                        }
+                        log
                     }
-                    let endpoint = format!("repos/{}/actions/jobs/{job_id}/logs", client.repo);
-                    let raw =
-                        github::with_background_deadlines(|| client.get_text(&endpoint)).ok()?;
-                    let parsed = filter_job_logs(&raw);
-                    fetched_logs.insert(job_id, parsed.clone());
-                    Some(parsed)
-                });
+                    None => None,
+                };
 
                 let (command, output) = match filtered {
                     Some(log) => (
@@ -1087,7 +1094,7 @@ fn sync_all_workspaces(
             }
 
             let markdown = format_ci_issues_md(&reports);
-            if write_ci_issues_atomic(&ws_dir, &markdown, false).is_ok() {
+            if write_ci_issues_atomic(&ws_dir, &markdown, false).is_ok() && all_logs_fetched {
                 state.synced_workspaces.insert(ws.name, fingerprint);
             }
         } else if ci_state.badge == Some(CiBadge::Passing) {

@@ -21,6 +21,13 @@ const COMMIT_TEMPLATE: &str = r#"json({
     "description" => description,
     "conflict" => conflict,
     "immutable" => immutable,
+    "current_working_copy" => current_working_copy,
+    "local_bookmark_names" => local_bookmarks.map(|b| b.name()),
+    "local_bookmark_conflicts" => local_bookmarks.map(|b| b.conflict()),
+}) ++ "\n""#;
+
+const BOOKMARK_ONLY_TEMPLATE: &str = r#"json({
+    "commit_id" => commit_id,
     "local_bookmark_names" => local_bookmarks.map(|b| b.name()),
     "local_bookmark_conflicts" => local_bookmarks.map(|b| b.conflict()),
 }) ++ "\n""#;
@@ -102,6 +109,7 @@ struct CommitInfo {
     description: String,
     conflict: bool,
     immutable: bool,
+    current_working_copy: bool,
     local_bookmarks: Vec<BookmarkRef>,
 }
 
@@ -113,6 +121,14 @@ struct RawCommitInfo {
     description: String,
     conflict: bool,
     immutable: bool,
+    current_working_copy: bool,
+    local_bookmark_names: Vec<String>,
+    local_bookmark_conflicts: Vec<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawBookmarkCommit {
+    commit_id: String,
     local_bookmark_names: Vec<String>,
     local_bookmark_conflicts: Vec<bool>,
 }
@@ -162,6 +178,112 @@ pub(crate) struct StackBookmark {
     pub remote_target: Option<String>,
 }
 
+fn load_scope_graph(
+    root: &Path,
+    revset: Option<&str>,
+    ignore_wc: bool,
+    origin_bookmarks: &BTreeMap<String, RemoteBookmark>,
+    trunk_bookmark: &str,
+) -> Result<(HashMap<String, CommitInfo>, HashSet<String>)> {
+    if let Some(revset) = revset {
+        let selected_commits = read_commits(root, revset, ignore_wc)?;
+        ensure!(
+            !selected_commits.is_empty(),
+            "Revset `{revset}` did not match any revisions"
+        );
+        let selected_ids: HashSet<String> = selected_commits
+            .iter()
+            .map(|c| c.commit_id.clone())
+            .collect();
+        // Load all non-trunk ancestors of selected commits so base resolution
+        // stops cleanly at `::trunk()`.
+        let graph_revset = format!("trunk()..({revset}) | ({revset})");
+        let graph_commits = read_commits(root, &graph_revset, true)?;
+        let mut by_id: HashMap<String, CommitInfo> = graph_commits
+            .into_iter()
+            .map(|c| (c.commit_id.clone(), c))
+            .collect();
+        for c in selected_commits {
+            by_id.entry(c.commit_id.clone()).or_insert(c);
+        }
+        Ok((by_id, selected_ids))
+    } else {
+        let connected = read_commits(root, "roots(trunk()..@):: & mutable()", ignore_wc)?;
+        let by_id: HashMap<String, CommitInfo> = connected
+            .into_iter()
+            .map(|c| (c.commit_id.clone(), c))
+            .collect();
+        let (up_to_at, descendants_of_at) = partition_around_working_copy(&by_id);
+        let selected_ids = select_default_commits(
+            &by_id,
+            &up_to_at,
+            &descendants_of_at,
+            origin_bookmarks,
+            trunk_bookmark,
+        );
+        Ok((by_id, selected_ids))
+    }
+}
+
+fn partition_around_working_copy(
+    commits: &HashMap<String, CommitInfo>,
+) -> (HashSet<String>, HashSet<String>) {
+    let Some(at_id) = commits
+        .values()
+        .find(|c| c.current_working_copy)
+        .map(|c| c.commit_id.clone())
+    else {
+        return (HashSet::new(), HashSet::new());
+    };
+
+    let mut up_to_at: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    up_to_at.insert(at_id.clone());
+    queue.push_back(at_id.clone());
+    while let Some(id) = queue.pop_front() {
+        if let Some(commit) = commits.get(&id) {
+            for parent_id in &commit.parents {
+                if commits.contains_key(parent_id) && up_to_at.insert(parent_id.clone()) {
+                    queue.push_back(parent_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, commit) in commits {
+        for parent_id in &commit.parents {
+            if commits.contains_key(parent_id) {
+                children
+                    .entry(parent_id.as_str())
+                    .or_default()
+                    .push(id.as_str());
+            }
+        }
+    }
+
+    let mut descendants_of_at: HashSet<String> = HashSet::new();
+    let mut desc_queue: VecDeque<&str> = VecDeque::new();
+    if let Some(kids) = children.get(at_id.as_str()) {
+        for &kid in kids {
+            if descendants_of_at.insert(kid.to_owned()) {
+                desc_queue.push_back(kid);
+            }
+        }
+    }
+    while let Some(id) = desc_queue.pop_front() {
+        if let Some(kids) = children.get(id) {
+            for &kid in kids {
+                if descendants_of_at.insert(kid.to_owned()) {
+                    desc_queue.push_back(kid);
+                }
+            }
+        }
+    }
+
+    (up_to_at, descendants_of_at)
+}
+
 /// Discover the current jj stack's eligible local bookmarks in bottom-to-top
 /// topological order without rejecting empty descriptions.
 pub(crate) fn discover_stack_bookmarks(
@@ -173,49 +295,8 @@ pub(crate) fn discover_stack_bookmarks(
     let origin_bookmarks = read_origin_bookmarks(root, ignore_wc)?;
     let trunk_bookmark = resolve_trunk_bookmark(root, git_dir, &origin_bookmarks)?;
 
-    let (all_commits, selected_ids) = if let Some(revset) = revset {
-        let selected_commits = read_commits(root, revset, ignore_wc)?;
-        ensure!(
-            !selected_commits.is_empty(),
-            "Revset `{revset}` did not match any revisions"
-        );
-        let selected_ids: HashSet<String> = selected_commits
-            .iter()
-            .map(|c| c.commit_id.clone())
-            .collect();
-        let graph_revset = format!("trunk()..({revset}) | ({revset})");
-        let graph_commits = read_commits(root, &graph_revset, true)?;
-        let mut by_id: HashMap<String, CommitInfo> = graph_commits
-            .into_iter()
-            .map(|c| (c.commit_id.clone(), c))
-            .collect();
-        for c in selected_commits {
-            by_id.entry(c.commit_id.clone()).or_insert(c);
-        }
-        (by_id, selected_ids)
-    } else {
-        let up_to_at: HashSet<String> = read_commits(root, "trunk()..@ & mutable()", ignore_wc)?
-            .into_iter()
-            .map(|c| c.commit_id)
-            .collect();
-        let descendants_of_at: HashSet<String> = read_commits(root, "(@:: ~ @) & mutable()", true)?
-            .into_iter()
-            .map(|c| c.commit_id)
-            .collect();
-        let connected = read_commits(root, "roots(trunk()..@):: & mutable()", true)?;
-        let by_id: HashMap<String, CommitInfo> = connected
-            .into_iter()
-            .map(|c| (c.commit_id.clone(), c))
-            .collect();
-        let selected_ids = select_default_commits(
-            &by_id,
-            &up_to_at,
-            &descendants_of_at,
-            &origin_bookmarks,
-            &trunk_bookmark,
-        );
-        (by_id, selected_ids)
-    };
+    let (all_commits, selected_ids) =
+        load_scope_graph(root, revset, ignore_wc, &origin_bookmarks, &trunk_bookmark)?;
 
     let mut commit_bookmarks: HashMap<String, Vec<String>> = HashMap::new();
     let mut commit_sort_key: HashMap<String, String> = HashMap::new();
@@ -274,12 +355,41 @@ pub(crate) fn discover_stack_bookmarks(
 pub(crate) fn local_pushed_bookmarks(root: &Path, git_dir: &Path) -> Result<Vec<(String, String)>> {
     let origin_bookmarks = read_origin_bookmarks(root, true)?;
     let trunk_bookmark = resolve_trunk_bookmark(root, git_dir, &origin_bookmarks)?;
-    let commits = read_commits(root, "bookmarks() & mutable()", true)?;
+    let output = run_jj(
+        root,
+        true,
+        &[
+            "log",
+            "--no-graph",
+            "-r",
+            "bookmarks() & mutable()",
+            "-T",
+            BOOKMARK_ONLY_TEMPLATE,
+        ],
+        "list local bookmarks on mutable revisions",
+    )?;
     let mut result = Vec::new();
-    for commit in commits {
-        for bm in eligible_bookmarks(&commit, &trunk_bookmark) {
-            if !bm.conflict && origin_bookmarks.contains_key(&bm.name) {
-                result.push((bm.name.clone(), commit.commit_id.clone()));
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let raw: RawBookmarkCommit = serde_json::from_str(line)
+            .with_context(|| format!("Invalid jj bookmark JSON: {line}"))?;
+        ensure!(
+            raw.local_bookmark_names.len() == raw.local_bookmark_conflicts.len(),
+            "Mismatched bookmark metadata arrays from jj"
+        );
+        for (name, conflict) in raw
+            .local_bookmark_names
+            .into_iter()
+            .zip(raw.local_bookmark_conflicts)
+        {
+            if !conflict
+                && is_eligible_bookmark(&name, &trunk_bookmark)
+                && origin_bookmarks.contains_key(&name)
+            {
+                result.push((name, raw.commit_id.clone()));
             }
         }
     }
@@ -311,12 +421,14 @@ pub fn run(client: &Client, opts: &PushOptions) -> Result<PushReport> {
     }
 
     if !opts.dry_run {
-        for (item, _) in &decisions {
-            if !opts.json {
-                println!("Pushing {} to origin", item.bookmark);
-            }
-            push_bookmark(&client.root, &item.bookmark, opts.allow_empty_description)?;
+        let bookmarks: Vec<&str> = decisions
+            .iter()
+            .map(|(item, _)| item.bookmark.as_str())
+            .collect();
+        if !opts.json {
+            println!("Pushing {} to origin", bookmarks.join(", "));
         }
+        push_bookmarks(&client.root, &bookmarks, opts.allow_empty_description)?;
 
         // Verify remote refs are up to date before creating or retargeting PRs.
         let updated_origin = read_origin_bookmarks(&client.root, true)?;
@@ -379,51 +491,13 @@ fn build_plan(
     origin_bookmarks: &BTreeMap<String, RemoteBookmark>,
     trunk_bookmark: &str,
 ) -> Result<Vec<PlannedBookmark>> {
-    let (all_commits, selected_ids) = if let Some(revset) = &opts.revset {
-        let selected_commits = read_commits(root, revset, true)?;
-        ensure!(
-            !selected_commits.is_empty(),
-            "Revset `{revset}` did not match any revisions"
-        );
-        let selected_ids: HashSet<String> = selected_commits
-            .iter()
-            .map(|c| c.commit_id.clone())
-            .collect();
-        // Load all non-trunk ancestors of selected commits so base resolution
-        // stops cleanly at `::trunk()`.
-        let graph_revset = format!("trunk()..({revset}) | ({revset})");
-        let graph_commits = read_commits(root, &graph_revset, true)?;
-        let mut by_id: HashMap<String, CommitInfo> = graph_commits
-            .into_iter()
-            .map(|c| (c.commit_id.clone(), c))
-            .collect();
-        for c in selected_commits {
-            by_id.entry(c.commit_id.clone()).or_insert(c);
-        }
-        (by_id, selected_ids)
-    } else {
-        let up_to_at: HashSet<String> = read_commits(root, "trunk()..@ & mutable()", true)?
-            .into_iter()
-            .map(|c| c.commit_id)
-            .collect();
-        let descendants_of_at: HashSet<String> = read_commits(root, "(@:: ~ @) & mutable()", true)?
-            .into_iter()
-            .map(|c| c.commit_id)
-            .collect();
-        let connected = read_commits(root, "roots(trunk()..@):: & mutable()", true)?;
-        let by_id: HashMap<String, CommitInfo> = connected
-            .into_iter()
-            .map(|c| (c.commit_id.clone(), c))
-            .collect();
-        let selected_ids = select_default_commits(
-            &by_id,
-            &up_to_at,
-            &descendants_of_at,
-            origin_bookmarks,
-            trunk_bookmark,
-        );
-        (by_id, selected_ids)
-    };
+    let (all_commits, selected_ids) = load_scope_graph(
+        root,
+        opts.revset.as_deref(),
+        true,
+        origin_bookmarks,
+        trunk_bookmark,
+    )?;
 
     plan_from_graph(
         &all_commits,
@@ -461,10 +535,9 @@ fn select_default_commits(
         if bms.is_empty() {
             continue;
         }
-        if up_to_at.contains(id) {
-            selected.insert(id.clone());
-        } else if descendants_of_at.contains(id)
-            && bms.iter().any(|b| origin_bookmarks.contains_key(&b.name))
+        if up_to_at.contains(id)
+            || (descendants_of_at.contains(id)
+                && bms.iter().any(|b| origin_bookmarks.contains_key(&b.name)))
         {
             selected.insert(id.clone());
         }
@@ -472,11 +545,16 @@ fn select_default_commits(
 
     // Ancestor closure: if an unpushed bookmarked commit sits between `@` and
     // an already-pushed descendant, include it so the child PR's base exists on origin.
+    // Stay within `up_to_at | descendants_of_at` so a merge commit cannot pull in
+    // commits from an unrelated sibling branch.
     let mut queue: VecDeque<String> = selected.iter().cloned().collect();
     let mut visited: HashSet<String> = selected.clone();
     while let Some(id) = queue.pop_front() {
         if let Some(commit) = commits.get(&id) {
             for parent_id in &commit.parents {
+                if !up_to_at.contains(parent_id) && !descendants_of_at.contains(parent_id) {
+                    continue;
+                }
                 if !visited.insert(parent_id.clone()) {
                     continue;
                 }
@@ -765,12 +843,17 @@ fn decide_pr_action(
         return Ok(PrDecision::Create { draft: !ready });
     };
 
-    if !pr.author.is_empty() && !pr.author.eq_ignore_ascii_case(current_user) {
+    if pr.author.is_empty() || !pr.author.eq_ignore_ascii_case(current_user) {
+        let owner = if pr.author.is_empty() {
+            "<unknown>"
+        } else {
+            pr.author.as_str()
+        };
         bail!(
             "PR #{} ({}) is owned by @{}, not @{}; refusing to modify",
             pr.number,
             item.bookmark,
-            pr.author,
+            owner,
             current_user
         );
     }
@@ -975,9 +1058,15 @@ fn verify_remote_refs(
             remote.target,
             item.commit_id
         );
+        let base_remote = origin_bookmarks.get(&item.base).with_context(|| {
+            format!(
+                "Base bookmark `{}` for `{}` does not exist on origin",
+                item.base, item.bookmark
+            )
+        })?;
         ensure!(
-            origin_bookmarks.contains_key(&item.base),
-            "Base bookmark `{}` for `{}` does not exist on origin",
+            !base_remote.conflict && !base_remote.target.is_empty(),
+            "Base bookmark `{}@origin` for `{}` is conflicted or has no target",
             item.base,
             item.bookmark
         );
@@ -1172,34 +1261,36 @@ fn read_commits(root: &Path, revset: &str, ignore_wc: bool) -> Result<Vec<Commit
             description: raw.description,
             conflict: raw.conflict,
             immutable: raw.immutable,
+            current_working_copy: raw.current_working_copy,
             local_bookmarks,
         });
     }
     Ok(commits)
 }
 
-fn push_bookmark(root: &Path, bookmark: &str, allow_empty_description: bool) -> Result<()> {
-    let mut args = vec!["git", "push", "--remote", "origin", "--bookmark", bookmark];
+fn push_bookmarks(root: &Path, bookmarks: &[&str], allow_empty_description: bool) -> Result<()> {
+    if bookmarks.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["git", "push", "--remote", "origin"];
+    for bookmark in bookmarks {
+        args.push("--bookmark");
+        args.push(bookmark);
+    }
     if allow_empty_description {
         args.push("--allow-empty-description");
     }
     run_jj(
         root,
-        false,
+        true,
         &args,
-        &format!("push bookmark `{bookmark}` to origin"),
+        &format!("push {} bookmark(s) to origin", bookmarks.len()),
     )?;
     Ok(())
 }
 
 fn run_jj(root: &Path, ignore_wc: bool, args: &[&str], context: &str) -> Result<String> {
-    let mut cmd = Command::new("jj");
-    cmd.current_dir(root)
-        .env("JJ_PAGER", "cat")
-        .args(["--no-pager", "--color=never"]);
-    if ignore_wc {
-        cmd.arg("--ignore-working-copy");
-    }
+    let mut cmd = crate::jj::jj_command(root, ignore_wc);
     cmd.args(args);
     let output = cmd
         .output()
@@ -1237,6 +1328,7 @@ mod tests {
             description: description.to_owned(),
             conflict: false,
             immutable: false,
+            current_working_copy: false,
             local_bookmarks: bookmarks
                 .iter()
                 .map(|b| BookmarkRef {
@@ -1384,13 +1476,81 @@ mod tests {
         };
         let pr = branch_pr(10, "stefan/1", "main", BranchPrState::Open, true, "stefan");
 
-        let decision =
-            decide_pr_action(&item, &[pr.clone()], "stefan", false, false, false).unwrap();
+        let decision = decide_pr_action(
+            &item,
+            std::slice::from_ref(&pr),
+            "stefan",
+            false,
+            false,
+            false,
+        )
+        .unwrap();
         assert!(matches!(decision, PrDecision::Unchanged { .. }));
 
         // Foreign owner must be rejected.
         let foreign = branch_pr(11, "stefan/1", "main", BranchPrState::Open, true, "alice");
         let err = decide_pr_action(&item, &[foreign], "stefan", false, false, false).unwrap_err();
         assert!(err.to_string().contains("owned by @alice"));
+
+        // Missing/empty author must fail closed.
+        let unknown = branch_pr(12, "stefan/1", "main", BranchPrState::Open, true, "");
+        let err = decide_pr_action(&item, &[unknown], "stefan", false, false, false).unwrap_err();
+        assert!(err.to_string().contains("refusing to modify"));
+    }
+
+    #[test]
+    fn ancestor_closure_does_not_cross_merge_into_sibling_branch() {
+        let c1 = commit("c1", &["trunk"], "base", &["stefan/1"]);
+        let sibling = commit("sib", &["trunk"], "unrelated sibling", &["other/branch"]);
+        // c2 is a pushed descendant of c1 that merges in `sib`.
+        let c2 = commit("c2", &["c1", "sib"], "merge", &["stefan/2"]);
+        let commits: HashMap<_, _> = [c1, sibling, c2]
+            .into_iter()
+            .map(|c| (c.commit_id.clone(), c))
+            .collect();
+        let up_to_at: HashSet<_> = ["c1"].into_iter().map(String::from).collect();
+        let descendants: HashSet<_> = ["c2"].into_iter().map(String::from).collect();
+        let origin = remote_map(&["main", "stefan/1", "stefan/2"]);
+
+        let selected = select_default_commits(&commits, &up_to_at, &descendants, &origin, "main");
+        assert_eq!(
+            selected,
+            ["c1", "c2"].into_iter().map(String::from).collect()
+        );
+    }
+
+    #[test]
+    fn verify_remote_refs_rejects_conflicted_or_empty_base() {
+        let item = PlannedBookmark {
+            bookmark: "stefan/2".to_owned(),
+            base: "stefan/1".to_owned(),
+            commit_id: "a".repeat(40),
+            title: "Second".to_owned(),
+        };
+        let decisions = vec![(item, PrDecision::Create { draft: true })];
+
+        let mut origin = BTreeMap::new();
+        origin.insert(
+            "stefan/2".to_owned(),
+            RemoteBookmark {
+                target: "a".repeat(40),
+                conflict: false,
+            },
+        );
+        origin.insert(
+            "stefan/1".to_owned(),
+            RemoteBookmark {
+                target: "b".repeat(40),
+                conflict: true,
+            },
+        );
+        assert!(verify_remote_refs(&decisions, &origin).is_err());
+
+        origin.get_mut("stefan/1").unwrap().conflict = false;
+        origin.get_mut("stefan/1").unwrap().target.clear();
+        assert!(verify_remote_refs(&decisions, &origin).is_err());
+
+        origin.get_mut("stefan/1").unwrap().target = "b".repeat(40);
+        assert!(verify_remote_refs(&decisions, &origin).is_ok());
     }
 }

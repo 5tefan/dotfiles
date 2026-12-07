@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -130,22 +130,48 @@ impl Store {
     pub fn at(directory: &Path) -> Result<Self> {
         private_directory(directory)?;
         let directory = directory.canonicalize()?;
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock_path = directory.join("lock");
-        regular_file_or_missing(&lock_path)?;
-        let lock = options.open(lock_path)?;
-        lock.try_lock().map_err(|error| {
-            anyhow::anyhow!(
-                "Another review command is using {}: {error}",
+        let lock = open_lock(&directory)?;
+        Ok(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    /// Open an existing draft directory (e.g. from `--draft-dir`) without creating
+    /// directories or changing permissions. Verifies that `directory` is an existing
+    /// non-symlink directory containing a regular (non-symlink) `draft.json` before
+    /// opening `lock`.
+    pub fn open_existing(directory: &Path) -> Result<Self> {
+        let dir_meta = fs::symlink_metadata(directory)
+            .with_context(|| format!("Draft directory does not exist: {}", directory.display()))?;
+        ensure!(
+            dir_meta.is_dir() && !dir_meta.file_type().is_symlink(),
+            "Draft directory must be an existing non-symlink directory: {}",
+            directory.display()
+        );
+        let draft_path = directory.join("draft.json");
+        let draft_meta = fs::symlink_metadata(&draft_path).with_context(|| {
+            format!(
+                "Draft directory {} does not contain draft.json",
                 directory.display()
             )
         })?;
+        ensure!(
+            draft_meta.is_file(),
+            "State file must be a regular file, not a symlink: {}",
+            draft_path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(
+                draft_meta.nlink() == 1,
+                "State file must not have hard links: {}",
+                draft_path.display()
+            );
+        }
+        let directory = directory.canonicalize()?;
+        let lock = open_lock(&directory)?;
         Ok(Self {
             directory,
             _lock: lock,
@@ -153,25 +179,7 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Option<Draft>> {
-        let path = self.directory.join("draft.json");
-        regular_file_or_missing(&path)?;
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).context("Cannot read draft"),
-        };
-        let draft: Draft = serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "Invalid draft at {}; no data was overwritten",
-                path.display()
-            )
-        })?;
-        ensure!(
-            draft.version == 1,
-            "Unsupported draft version {}",
-            draft.version
-        );
-        Ok(Some(draft))
+        load_draft_readonly(&self.directory)
     }
 
     pub fn save(&self, draft: &Draft) -> Result<()> {
@@ -225,6 +233,60 @@ impl Store {
         let (_, path) = file.keep()?;
         Ok(path)
     }
+}
+
+fn open_lock(directory: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock_path = directory.join("lock");
+    regular_file_or_missing(&lock_path)?;
+    let lock = options.open(lock_path)?;
+    lock.try_lock().map_err(|error| {
+        anyhow::anyhow!(
+            "Another review command is using {}: {error}",
+            directory.display()
+        )
+    })?;
+    Ok(lock)
+}
+
+/// Read `draft.json` from `directory` without acquiring a lock or creating files.
+/// Returns `Ok(None)` when `draft.json` does not exist, and errors on symlinks,
+/// corrupt JSON, or unsupported draft versions.
+pub fn load_draft_readonly(directory: &Path) -> Result<Option<Draft>> {
+    let path = directory.join("draft.json");
+    regular_file_or_missing(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context("Cannot read draft"),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).context("Cannot read draft")?;
+    let draft: Draft = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "Invalid draft at {}; no data was overwritten",
+            path.display()
+        )
+    })?;
+    ensure!(
+        draft.version == 1,
+        "Unsupported draft version {}",
+        draft.version
+    );
+    Ok(Some(draft))
 }
 
 pub fn draft_key(pr: &PullRequest) -> String {
@@ -533,6 +595,46 @@ fn state_entry(path: &[u8]) -> bool {
             .is_none_or(|part| part.eq_ignore_ascii_case(b"zed-pr-review"))
 }
 
+/// Verify that `head` (a full 40- or 64-hex Git commit ID) does not track any
+/// private review state paths under `scratch/zed-pr-review` (case-insensitively).
+pub fn check_incoming_head(root: &Path, git_dir: &Path, head: &str) -> Result<()> {
+    ensure!(
+        (head.len() == 40 || head.len() == 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Incoming head must be a full Git commit ID"
+    );
+    let kind = output(
+        git_command(root, git_dir).args(["cat-file", "-t", head]),
+        "check incoming commit type",
+    )?;
+    ensure!(kind == b"commit\n", "Incoming head is not a Git commit");
+    let top_level = output(
+        git_command(root, git_dir).args(["ls-tree", "--full-tree", "--name-only", "-z", head]),
+        "check incoming head for tracked state paths",
+    )?;
+    if !top_level
+        .split(|byte| *byte == 0)
+        .any(|name| name.eq_ignore_ascii_case(b"scratch"))
+    {
+        return Ok(());
+    }
+    let tree = output(
+        git_command(root, git_dir).args([
+            "ls-tree",
+            "-r",
+            "--full-tree",
+            "--name-only",
+            "-z",
+            head,
+        ]),
+        "check incoming head for tracked state paths",
+    )?;
+    ensure!(
+        !tree.split(|byte| *byte == 0).any(state_entry),
+        "Private state paths are tracked in the incoming head; move state outside the repository. Nothing was untracked"
+    );
+    Ok(())
+}
+
 fn ensure_untracked(root: &Path, git_dir: &Path, incoming_head: Option<&str>) -> Result<()> {
     let mut jj = local_command("jj", root);
     let tracked = output(
@@ -560,31 +662,7 @@ fn ensure_untracked(root: &Path, git_dir: &Path, incoming_head: Option<&str>) ->
         "Private state paths are tracked in the Git index; nothing was untracked"
     );
     if let Some(head) = incoming_head {
-        ensure!(
-            (head.len() == 40 || head.len() == 64)
-                && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Incoming head must be a full Git commit ID"
-        );
-        let kind = output(
-            git_command(root, git_dir).args(["cat-file", "-t", head]),
-            "check incoming commit type",
-        )?;
-        ensure!(kind == b"commit\n", "Incoming head is not a Git commit");
-        let tree = output(
-            git_command(root, git_dir).args([
-                "ls-tree",
-                "-r",
-                "--full-tree",
-                "--name-only",
-                "-z",
-                head,
-            ]),
-            "check incoming head for tracked state paths",
-        )?;
-        ensure!(
-            !tree.split(|byte| *byte == 0).any(state_entry),
-            "Private state paths are tracked in the incoming head; move state outside the repository. Nothing was untracked"
-        );
+        check_incoming_head(root, git_dir, head)?;
     }
     Ok(())
 }
@@ -621,15 +699,25 @@ fn install_ignore(directory: &Path) -> Result<()> {
 fn verify_git_ignore(root: &Path, git_dir: &Path) -> Result<()> {
     // Check files without creating probe data. The local '*' rule also prevents
     // Git and jj from descending into future draft/session directories.
-    for path in [
+    const PROBES: [&str; 3] = [
         "scratch/zed-pr-review/.gitignore",
         "scratch/zed-pr-review/draft.json",
         "scratch/zed-pr-review/sessions/probe.json",
-    ] {
-        output(
-            git_command(root, git_dir).args(["check-ignore", "--no-index", "-q", "--", path]),
-            "verify that local review state is ignored by Git",
-        )?;
+    ];
+    let stdout = output(
+        git_command(root, git_dir)
+            .args(["check-ignore", "--no-index", "--"])
+            .args(PROBES),
+        "verify that local review state is ignored by Git",
+    )?;
+    for probe in PROBES {
+        ensure!(
+            stdout
+                .split(|byte| *byte == b'\n')
+                .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+                .any(|entry| entry == probe.as_bytes()),
+            "Local review state path `{probe}` is not ignored by Git"
+        );
     }
     Ok(())
 }
@@ -1274,9 +1362,51 @@ mod tests {
         let store = Store::open(dir.path(), &pr()).unwrap();
         fs::write(store.directory.join("draft.json"), "bad JSON").unwrap();
         assert!(store.load().is_err());
+        assert!(load_draft_readonly(&store.directory).is_err());
         let mut draft = Draft::new(pr());
         draft.version = 99;
         store.save(&draft).unwrap();
         assert!(store.load().is_err());
+        assert!(load_draft_readonly(&store.directory).is_err());
+    }
+
+    #[test]
+    fn open_existing_and_load_draft_readonly_enforce_safety() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(Store::open_existing(&missing).is_err());
+        assert!(
+            !missing.exists(),
+            "open_existing must not create directories"
+        );
+        assert!(load_draft_readonly(&missing).unwrap().is_none());
+
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        assert!(Store::open_existing(&empty).is_err());
+        assert!(
+            !empty.join("lock").exists(),
+            "open_existing must not create lock without draft.json"
+        );
+
+        let store = Store::open(dir.path(), &pr()).unwrap();
+        store.save(&Draft::new(pr())).unwrap();
+        let draft_dir = store.directory.clone();
+        drop(store);
+
+        let loaded = load_draft_readonly(&draft_dir).unwrap().unwrap();
+        assert!(loaded.pr.same_revision(&pr()));
+
+        let reopened = Store::open_existing(&draft_dir).unwrap();
+        assert!(reopened.load().unwrap().is_some());
+        drop(reopened);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_dir = dir.path().join("link-dir");
+            symlink(&draft_dir, &link_dir).unwrap();
+            assert!(Store::open_existing(&link_dir).is_err());
+        }
     }
 }
