@@ -29,6 +29,7 @@ use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedGroup, IndexedT
 use crate::github::Client;
 use crate::log_data::is_valid_pr_url;
 use crate::log_view::{Screen, open_url_in_browser, plain_status};
+use crate::markdown::render_markdown;
 use crate::message::review_summary;
 use crate::model::{Comment, PrLink, PullRequest};
 use crate::push;
@@ -99,6 +100,7 @@ struct AppState {
     rows: Vec<ListRow>,
     selected_row: Option<usize>,
     list_scroll: usize,
+    detail_scroll: u16,
     focus: FocusTarget,
     include_all: bool,
     show_whole_stack: bool,
@@ -123,6 +125,7 @@ impl AppState {
             rows: Vec::new(),
             selected_row: None,
             list_scroll: 0,
+            detail_scroll: 0,
             focus: FocusTarget::Snippet,
             include_all,
             show_whole_stack: false,
@@ -319,6 +322,7 @@ impl AppState {
             current_pos.saturating_sub(delta.unsigned_abs())
         };
         self.selected_row = Some(selectable[next_pos]);
+        self.detail_scroll = 0;
         self.clamp_focus();
     }
 
@@ -1056,6 +1060,14 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
         KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+        KeyCode::PageDown => app.detail_scroll = app.detail_scroll.saturating_add(5),
+        KeyCode::PageUp => app.detail_scroll = app.detail_scroll.saturating_sub(5),
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.detail_scroll = app.detail_scroll.saturating_add(5);
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            app.detail_scroll = app.detail_scroll.saturating_sub(5);
+        }
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.cycle_focus(false),
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.cycle_focus(true),
         KeyCode::Char(' ') | KeyCode::Enter if key.kind == KeyEventKind::Press => {
@@ -1136,10 +1148,16 @@ fn handle_click(
         {
             match &region.action {
                 HitAction::SelectRow(idx) => {
+                    if app.selected_row != Some(*idx) {
+                        app.detail_scroll = 0;
+                    }
                     app.selected_row = Some(*idx);
                     app.clamp_focus();
                 }
                 HitAction::ToggleRowResolve(idx) => {
+                    if app.selected_row != Some(*idx) {
+                        app.detail_scroll = 0;
+                    }
                     app.selected_row = Some(*idx);
                     app.clamp_focus();
                     *pending = Some(PendingAction::ToggleResolve);
@@ -1856,7 +1874,8 @@ fn draw_detail(
     // 2. Action bar (keyboard-focusable via Tab/h/l + Space, and clickable).
     draw_action_bar(frame, app, selected, actions_area, hit_regions);
 
-    // 3. Thread comments / staged reply / review comment body.
+    // 3. Thread comments / staged reply / review comment body (rendered as Markdown preview).
+    let file_ext = Path::new(path).extension().and_then(|e| e.to_str());
     let mut body_lines: Vec<Line> = Vec::new();
     match selected {
         ListRow::Thread(item) => {
@@ -1873,9 +1892,12 @@ fn draw_detail(
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]));
-                for text_line in comment.body.lines() {
-                    body_lines.push(Line::from(format!("  {}", plain_status(text_line))));
-                }
+                body_lines.extend(render_markdown(
+                    &comment.body,
+                    "  ",
+                    Style::default(),
+                    file_ext,
+                ));
                 body_lines.push(Line::from(""));
             }
             if let Some(draft) = app.drafts.get(&(item.pr_number, item.thread.id.clone())) {
@@ -1903,12 +1925,12 @@ fn draw_detail(
                             .add_modifier(Modifier::BOLD),
                     ));
                     body_lines.push(Line::from(header_spans));
-                    for text_line in reply.lines() {
-                        body_lines.push(Line::styled(
-                            format!("  {}", plain_status(text_line)),
-                            Style::default().fg(Color::Green),
-                        ));
-                    }
+                    body_lines.extend(render_markdown(
+                        reply,
+                        "  ",
+                        Style::default().fg(Color::Green),
+                        file_ext,
+                    ));
                     body_lines.push(Line::from(""));
                 }
                 if draft.resolve {
@@ -1952,15 +1974,20 @@ fn draw_detail(
                     .add_modifier(Modifier::BOLD),
             ));
             body_lines.push(Line::from(header_spans));
-            for text_line in comment.body.lines() {
-                body_lines.push(Line::from(format!("  {}", plain_status(text_line))));
-            }
+            body_lines.extend(render_markdown(
+                &comment.body,
+                "  ",
+                Style::default(),
+                file_ext,
+            ));
         }
         ListRow::Header(_) => {}
     }
 
     frame.render_widget(
-        Paragraph::new(Text::from(body_lines)).wrap(Wrap { trim: false }),
+        Paragraph::new(Text::from(body_lines))
+            .wrap(Wrap { trim: false })
+            .scroll((app.detail_scroll, 0)),
         comments_area,
     );
 }

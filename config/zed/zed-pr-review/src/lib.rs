@@ -4,6 +4,7 @@ pub mod feedback_view;
 pub mod github;
 pub mod log_data;
 pub mod log_view;
+pub mod markdown;
 pub mod message;
 pub mod model;
 pub mod push;
