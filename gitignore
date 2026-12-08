@@ -9,3 +9,4 @@ scratch/
 .pi/
 .lima/
 .workspaces/
+node_modules/

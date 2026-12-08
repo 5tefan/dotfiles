@@ -20,7 +20,12 @@ Both modes are **strictly local only**, with no exceptions:
 - **Never** edit `scratch/zed-pr-review/**/draft.json` or `scratch/zed-pr-review/feedback/**` directly. Always write through `zed-pr-review` so file locks, atomic writes, blob checks, and hunk validation stay intact.
 - **Never** edit or delete pre-existing human-written draft comments or draft replies unless the user explicitly asks you to revise them.
 - **Always** pass `--agent` when drafting comments or replies, and pass raw Markdown (do not manually wrap in `>` or add `\- an agent`). The CLI stores an `agent` flag locally so the user sees an `[agent]` badge in `Ctrl-Shift-F`, and deterministically renders the blockquote plus `\- an agent` signature when the user publishes to GitHub.
-- **Never** move or modify the user's `jj` working copy (`@`). Inspect files at specific revisions with `JJ_PAGER=cat jj --ignore-working-copy file show -r <change_id> <path>` or `JJ_PAGER=cat jj --ignore-working-copy diff -r <change_id>`.
+- **Never** run `git` in a `jj` repository, including read-only commands such as `git show`, `git diff`, `git log`, `git status`, or `git rev-parse`. Check whether a `.jj` directory exists at the repository root. When `.jj` is present, use `zed-pr-review` and read-only `jj` commands (`JJ_PAGER=cat jj --ignore-working-copy file show`, `diff`, `log`, or `file list`) instead of `git`.
+- **Never** move or modify the user's `jj` working copy (`@`). Inspect files, diffs, or history at specific revisions with `JJ_PAGER=cat jj --ignore-working-copy file show -r <change_id> <path>`, `JJ_PAGER=cat jj --ignore-working-copy diff -r <change_id>`, or `JJ_PAGER=cat jj --ignore-working-copy log -r <revset>`.
+- **Pass these rules into every subagent prompt.** Subagents do not see this skill file or earlier conversation turns. Whenever you delegate PR reviews, diff inspection, or feedback analysis to subagents, tell each subagent explicitly:
+  - whether this is a `jj` repository, and if so, **never** run any `git` command and **never** modify `@`,
+  - to use `zed-pr-review` and `JJ_PAGER=cat jj --ignore-working-copy ...` for all repository inspection, and
+  - to obey the local-only boundary (never publish, submit, or resolve on GitHub; never edit `scratch/zed-pr-review/**` directly; always pass `--agent`).
 
 ---
 
@@ -46,7 +51,7 @@ Both modes are **strictly local only**, with no exceptions:
      ~/.config/zed/zed-pr-review/target/release/zed-pr-review diff --pr <N>
      ```
      Use `--file <REPO_RELATIVE_PATH>` to narrow to one file when a diff is large.
-   - Read surrounding file context at the PR's revision when needed:
+   - Read surrounding file context at the PR's revision when needed (in a `jj` repository, do not use `git show` or `git diff` with `head_sha` or `base_sha`):
      ```sh
      JJ_PAGER=cat jj --ignore-working-copy file show -r <change_id> <path>
      ```
@@ -94,7 +99,7 @@ Both modes are **strictly local only**, with no exceptions:
 2. **Inspect code context and local fixes**
    For each unresolved thread:
    - Read the thread's comments carefully.
-   - Check the relevant file and revision using read-only `jj`:
+   - Check the relevant file and revision using read-only `jj` (do not run `git` in a `jj` repository):
      ```sh
      JJ_PAGER=cat jj --ignore-working-copy file show -r <change_id> <path>
      JJ_PAGER=cat jj --ignore-working-copy diff -r <change_id>
