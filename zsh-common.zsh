@@ -27,3 +27,7 @@ source $HOME/.z.sh
 [ -d ~/.cargo/bin ] && export PATH=$PATH:~/.cargo/bin
 
 set -o emacs
+
+bindkey '^[[3~' delete-char
+bindkey '^[[1;5D' backward-word
+bindkey '^[[1;5C' forward-word
