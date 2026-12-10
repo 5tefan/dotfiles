@@ -2,7 +2,7 @@
 
 use super::Client;
 use super::parse::{required_string, validate_path, validate_sha};
-use crate::model::{ReviewThread, ThreadComment};
+use crate::model::{ReviewSummary, ReviewThread, ThreadComment};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -50,6 +50,17 @@ const REVIEW_THREADS_QUERY: &str = r#"query($owner: String!, $name: String!, $nu
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       headRefOid
+      reviews(first: 100) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          author { login }
+          state
+          body
+          submittedAt
+          url
+        }
+      }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -73,6 +84,24 @@ const REVIEW_THREADS_QUERY: &str = r#"query($owner: String!, $name: String!, $nu
               url
             }
           }
+        }
+      }
+    }
+  }
+}"#;
+
+const REVIEW_SUMMARIES_QUERY: &str = r#"query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviews(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          author { login }
+          state
+          body
+          submittedAt
+          url
         }
       }
     }
@@ -151,6 +180,14 @@ pub(crate) struct ReviewThreadsPage {
     pub threads: Vec<(ReviewThread, Option<String>)>,
     pub has_next_page: bool,
     pub end_cursor: Option<String>,
+    pub reviews: Vec<ReviewSummary>,
+    pub reviews_next_cursor: Option<String>,
+}
+
+struct ReviewSummariesPage {
+    reviews: Vec<ReviewSummary>,
+    has_next_page: bool,
+    end_cursor: Option<String>,
 }
 
 struct ThreadCommentsPage {
@@ -239,16 +276,28 @@ impl Client {
         bookmark: &str,
         head_sha: &str,
     ) -> Result<Vec<ReviewThread>> {
+        Ok(self.fetch_review_feedback(pr_number, bookmark, head_sha)?.1)
+    }
+
+    /// Fetch both review summaries and review threads for a pull request via GitHub's GraphQL API.
+    /// Paginates threads, per-thread comments, and reviews.
+    pub fn fetch_review_feedback(
+        &self,
+        pr_number: u64,
+        bookmark: &str,
+        head_sha: &str,
+    ) -> Result<(Vec<ReviewSummary>, Vec<ReviewThread>)> {
         self.validate_target()?;
         ensure!(pr_number > 0, "PR number must be greater than 0");
         let (owner, name) = self
             .repo
             .split_once('/')
             .context("Repository must be OWNER/REPO")?;
+        let mut reviews = Vec::new();
         let mut threads = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
-        for _ in 0..MAX_GRAPHQL_PAGES {
+        for page_index in 0..MAX_GRAPHQL_PAGES {
             let response = self.graphql(
                 REVIEW_THREADS_QUERY,
                 &json!({
@@ -259,12 +308,22 @@ impl Client {
                 }),
             )?;
             let page = parse_review_threads_page(&response, pr_number, bookmark, head_sha)?;
+            if page_index == 0 {
+                reviews.extend(page.reviews);
+                self.paginate_review_summaries(
+                    owner,
+                    name,
+                    pr_number,
+                    &mut reviews,
+                    page.reviews_next_cursor,
+                )?;
+            }
             for (mut thread, comments_cursor) in page.threads {
                 self.paginate_thread_comments(&mut thread, comments_cursor)?;
                 threads.push(thread);
             }
             if !page.has_next_page {
-                return Ok(threads);
+                return Ok((reviews, threads));
             }
             let next = page
                 .end_cursor
@@ -276,6 +335,53 @@ impl Client {
             cursor = Some(next);
         }
         bail!("GitHub GraphQL reviewThreads pagination exceeded {MAX_GRAPHQL_PAGES}-page limit")
+    }
+
+    fn paginate_review_summaries(
+        &self,
+        owner: &str,
+        name: &str,
+        pr_number: u64,
+        reviews: &mut Vec<ReviewSummary>,
+        initial_cursor: Option<String>,
+    ) -> Result<()> {
+        let Some(mut cursor) = initial_cursor else {
+            return Ok(());
+        };
+        let mut seen_cursors = HashSet::new();
+        seen_cursors.insert(cursor.clone());
+        for _ in 0..MAX_GRAPHQL_PAGES {
+            let response = self.graphql(
+                REVIEW_SUMMARIES_QUERY,
+                &json!({
+                    "owner": owner,
+                    "name": name,
+                    "number": pr_number,
+                    "after": cursor,
+                }),
+            )?;
+            check_graphql_errors(&response)?;
+            let container = response
+                .get("data")
+                .and_then(|d| d.get("repository"))
+                .and_then(|r| r.get("pullRequest"))
+                .and_then(|p| p.get("reviews"))
+                .context("Missing reviews in GraphQL response")?;
+            let page = parse_review_summaries(container)?;
+            reviews.extend(page.reviews);
+            if !page.has_next_page {
+                return Ok(());
+            }
+            let next = page
+                .end_cursor
+                .context("reviews pageInfo missing endCursor")?;
+            ensure!(
+                seen_cursors.insert(next.clone()),
+                "GitHub GraphQL reviews pagination repeated cursor"
+            );
+            cursor = next;
+        }
+        bail!("GitHub GraphQL reviews pagination exceeded {MAX_GRAPHQL_PAGES}-page limit")
     }
 
     /// Re-fetch a single review thread by its GraphQL node ID.
@@ -563,8 +669,95 @@ pub(crate) fn parse_review_threads_page(
             resolved_head_sha,
         )?);
     }
+    let (reviews, reviews_next_cursor) = match pr.get("reviews").filter(|v| !v.is_null()) {
+        Some(container) => {
+            let page = parse_review_summaries(container)?;
+            let next = if page.has_next_page {
+                let cursor = page
+                    .end_cursor
+                    .context("reviews pageInfo has hasNextPage=true but missing endCursor")?;
+                Some(cursor)
+            } else {
+                None
+            };
+            (page.reviews, next)
+        }
+        None => (Vec::new(), None),
+    };
     Ok(ReviewThreadsPage {
         threads,
+        has_next_page,
+        end_cursor,
+        reviews,
+        reviews_next_cursor,
+    })
+}
+
+fn parse_review_summaries(value: &Value) -> Result<ReviewSummariesPage> {
+    let has_next_page = value
+        .get("pageInfo")
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let end_cursor = value
+        .get("pageInfo")
+        .and_then(|p| p.get("endCursor"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let nodes = value
+        .get("nodes")
+        .and_then(Value::as_array)
+        .context("reviews.nodes is not an array")?;
+    let mut reviews = Vec::new();
+    for node in nodes {
+        if node.is_null() {
+            continue;
+        }
+        let body = node
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if body.trim().is_empty() {
+            continue;
+        }
+        let id = node
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let author = node
+            .get("author")
+            .and_then(|a| a.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("ghost")
+            .to_owned();
+        let state = node
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let submitted_at = node
+            .get("submittedAt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let url = node
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        reviews.push(ReviewSummary {
+            id,
+            author,
+            state,
+            body,
+            submitted_at,
+            url,
+        });
+    }
+    Ok(ReviewSummariesPage {
+        reviews,
         has_next_page,
         end_cursor,
     })

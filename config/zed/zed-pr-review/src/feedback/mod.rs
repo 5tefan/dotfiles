@@ -1,7 +1,12 @@
 //! Local-first GitHub review-thread feedback workflow for stacked jj PRs.
 
+mod export;
 mod thread_badges;
 
+pub use export::{
+    fetch_review_stack_feedback, load_local_review_drafts, offline_review_stack_index,
+    render_export_markdown,
+};
 pub use thread_badges::{ThreadBadgeHandle, ThreadBadgeRequest, spawn_badge_worker};
 
 use std::collections::{HashMap, HashSet};
@@ -16,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::github::{BranchPrState, Client};
-use crate::model::{ReviewThread, ThreadComment};
+use crate::model::{ReviewSummary, ReviewThread, ThreadComment};
 use crate::push::{self, StackBookmark};
 use crate::store::{Store, private_directory};
 
@@ -121,6 +126,8 @@ pub struct IndexedGroup {
     pub pr_title: String,
     pub pr_url: String,
     pub head_sha: String,
+    #[serde(default)]
+    pub reviews: Vec<ReviewSummary>,
     pub threads: Vec<ReviewThread>,
 }
 
@@ -325,7 +332,8 @@ pub fn fetch_stack_feedback(
             pr_spec,
             Some(&format!("{}/{}", client.host, client.repo)),
         )?;
-        let threads = client.fetch_review_threads(pr.number, &pr.head_ref, &pr.head_sha)?;
+        let (reviews, threads) =
+            client.fetch_review_feedback(pr.number, &pr.head_ref, &pr.head_sha)?;
         let (change_id, commit_id) =
             lookup_local_bookmark_ids(&client.root, &client.git_dir, &pr.head_ref)
                 .unwrap_or_default();
@@ -341,6 +349,7 @@ pub fn fetch_stack_feedback(
                 pr_title: pr.title,
                 pr_url: pr.url,
                 head_sha: pr.head_sha,
+                reviews,
                 threads,
             }],
         });
@@ -362,7 +371,7 @@ fn fetch_bookmark_group(client: &Client, bm: &StackBookmark) -> Result<Option<In
     let Some(pr) = prs.into_iter().find(|p| p.state == BranchPrState::Open) else {
         return Ok(None);
     };
-    let threads = client.fetch_review_threads(pr.number, &bm.bookmark, &pr.head_sha)?;
+    let (reviews, threads) = client.fetch_review_feedback(pr.number, &bm.bookmark, &pr.head_sha)?;
     Ok(Some(IndexedGroup {
         bookmark: bm.bookmark.clone(),
         change_id: bm.change_id.clone(),
@@ -371,6 +380,7 @@ fn fetch_bookmark_group(client: &Client, bm: &StackBookmark) -> Result<Option<In
         pr_title: pr.title,
         pr_url: pr.url,
         head_sha: pr.head_sha,
+        reviews,
         threads,
     }))
 }
@@ -1415,6 +1425,7 @@ mod tests {
                 pr_title: "Feat A".into(),
                 pr_url: "https://github.com/org/repo/pull/7".into(),
                 head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                reviews: vec![],
                 threads: vec![outdated, resolved],
             }],
         };

@@ -391,12 +391,12 @@ impl WatchWorkerState {
                 status: loading_msg,
             });
 
-            match pr_client.fetch_review_threads(
+            match pr_client.fetch_review_feedback(
                 entry.pr.number,
                 &entry.pr.head_ref,
                 &entry.pr.head_sha,
             ) {
-                Ok(threads) => {
+                Ok((reviews, threads)) => {
                     self.last_change_id = Some(rev.change_id.clone());
                     let group = IndexedGroup {
                         bookmark: entry.pr.head_ref.clone(),
@@ -406,6 +406,7 @@ impl WatchWorkerState {
                         pr_title: entry.pr.title.clone(),
                         pr_url: entry.pr.url.clone(),
                         head_sha: entry.pr.head_sha.clone(),
+                        reviews,
                         threads,
                     };
                     self.review_cache.insert(cache_key, group.clone());

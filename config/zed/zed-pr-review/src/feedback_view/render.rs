@@ -811,6 +811,7 @@ mod tests {
                 pr_title: "Add feature".into(),
                 pr_url: "https://github.com/org/repo/pull/10".into(),
                 head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                reviews: vec![],
                 threads: vec![
                     ReviewThread {
                         id: "PRRT_1".into(),
@@ -951,6 +952,7 @@ mod tests {
             pr_title: "Follow-up feature".into(),
             pr_url: "https://github.com/org/repo/pull/11".into(),
             head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            reviews: vec![],
             threads: vec![ReviewThread {
                 id: "PRRT_3".into(),
                 is_resolved: false,

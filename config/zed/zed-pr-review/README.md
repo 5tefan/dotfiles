@@ -128,7 +128,7 @@ Subcommands:
 - `discard [--yes]` — archive and clear a local draft
 - `recover [--retry]` — reconcile an uncertain submission against GitHub before retrying
 - `ready [--reviewer <USER|ORG/TEAM>]` — mark the current PR ready for review
-- `feedback [fetch | list [--cached] [--json] | show <INDEX> | open <INDEX> | reply [<INDEX> | --thread <ID>] [--body <TEXT|->] [--body-file <PATH>] [--agent] | resolve <INDEX> | unresolve <INDEX> | clear <INDEX> | publish | recover]` — inspect, draft local replies/resolutions for, and safely publish GitHub review threads on your stack
+- `feedback [fetch | list [--cached] [--json] | export [--cached] [--all] | show <INDEX> | open <INDEX> | reply [<INDEX> | --thread <ID>] [--body <TEXT|->] [--body-file <PATH>] [--agent] | resolve <INDEX> | unresolve <INDEX> | clear <INDEX> | publish | recover]` — inspect, export as Markdown, draft local replies/resolutions for, and safely publish GitHub review threads on your stack
 
 ## State Layout and Submission Safety
 

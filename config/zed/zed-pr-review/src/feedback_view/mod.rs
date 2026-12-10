@@ -426,7 +426,7 @@ fn execute_action(
         PendingAction::Refresh => {
             let review_ctx = app.review_context().cloned();
             let refreshed = if let Some(ref ctx) = review_ctx {
-                let threads = client.fetch_review_threads(
+                let (reviews, threads) = client.fetch_review_feedback(
                     ctx.pr.number,
                     &ctx.pr.head_ref,
                     &ctx.pr.head_sha,
@@ -443,6 +443,7 @@ fn execute_action(
                         pr_title: ctx.pr.title.clone(),
                         pr_url: ctx.pr.url.clone(),
                         head_sha: ctx.pr.head_sha.clone(),
+                        reviews,
                         threads,
                     }],
                 }

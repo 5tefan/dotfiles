@@ -291,11 +291,16 @@ if args[:1] == ["api"]:
                     "nodes": t["comments"],
                 }
                 nodes.append(t_copy)
+            review_nodes = state.get("reviews", {}).get(num, [])
             print(json.dumps({
                 "data": {
                     "repository": {
                         "pullRequest": {
                             "headRefOid": pr["head"]["sha"],
+                            "reviews": {
+                                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                                "nodes": review_nodes,
+                            },
                             "reviewThreads": {
                                 "pageInfo": {"hasNextPage": False, "endCursor": None},
                                 "nodes": nodes,
@@ -651,6 +656,111 @@ fn agent_feedback_reply_by_thread_id_and_json_draft_state_and_publish_quoting() 
         comments[1]["body"],
         "> Explained the edge case.\n>\n> ```rust\n> fn b() -> i32 { 2 }\n> ```\n\n\\- an agent"
     );
+
+    Ok(())
+}
+
+#[test]
+fn feedback_export_outputs_markdown_with_github_summaries_threads_and_local_drafts() -> Result<()> {
+    let fx = FeedbackFixture::new()?;
+
+    // Add a GitHub review summary (and one empty-body review that should be skipped) on PR #101.
+    let mut state = fx.read_state()?;
+    state["reviews"] = json!({
+        "101": [
+            {
+                "id": "PRR_1",
+                "author": {"login": "alice"},
+                "state": "CHANGES_REQUESTED",
+                "body": "Please address the naming and add a doc comment.",
+                "submittedAt": "2026-01-01T00:00:00Z",
+                "url": "https://github.com/owner/project/pull/101#pullrequestreview-1"
+            },
+            {
+                "id": "PRR_2",
+                "author": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "   ",
+                "submittedAt": "2026-01-01T01:00:00Z",
+                "url": "https://github.com/owner/project/pull/101#pullrequestreview-2"
+            }
+        ]
+    });
+    fx.write_state(&state)?;
+
+    let sha_a = state["prs"][0]["head"]["sha"].as_str().unwrap().to_owned();
+    let sha_b = state["prs"][1]["head"]["sha"].as_str().unwrap().to_owned();
+
+    // Fetch first, then stage a local reply and resolve on thread 1 (PR #101).
+    run_ok(&mut fx.cmd(&["feedback", "fetch"]))?;
+    run_ok(&mut fx.cmd(&[
+        "feedback",
+        "reply",
+        "1",
+        "--body",
+        "Renamed in next commit.",
+    ]))?;
+    run_ok(&mut fx.cmd(&["feedback", "resolve", "1"]))?;
+
+    // Also save a local inline review draft for PR #102.
+    let pr102 = zed_pr_review::model::PullRequest {
+        host: "github.com".into(),
+        repo: REPO.into(),
+        number: 102,
+        url: format!("https://github.com/{REPO}/pull/102"),
+        title: "feat b".into(),
+        head_sha: sha_b.clone(),
+        base_sha: sha_a.clone(),
+        head_repo: REPO.into(),
+        head_ref: "feat-b".into(),
+        author: "stefan".into(),
+        reviewer: "stefan".into(),
+    };
+    let mut local_draft = zed_pr_review::store::Draft::new(pr102.clone());
+    local_draft.comments.push(zed_pr_review::model::Comment {
+        path: "b.rs".into(),
+        start_line: 1,
+        line: 2,
+        column: 1,
+        selected_text: "pub fn b() -> i32 {\n    2".into(),
+        body: "Consider returning a Result here.".into(),
+        agent: false,
+    });
+    let draft_dir = fx
+        .root
+        .join("scratch/zed-pr-review")
+        .join(zed_pr_review::store::draft_key(&pr102));
+    let store = zed_pr_review::store::Store::at(&draft_dir)?;
+    store.save(&local_draft)?;
+
+    // Run live `feedback export` and verify Markdown structure and content.
+    let out = run_ok(&mut fx.cmd(&["feedback", "export"]))?;
+    let md = String::from_utf8(out.stdout)?;
+    assert!(md.starts_with(&format!(
+        "# Review feedback\n\n## Branch: `feat-a`\n\nSha: {sha_a}\n"
+    )));
+    assert!(md.contains("### Summary (@alice, CHANGES_REQUESTED)\n\nPlease address the naming and add a doc comment."));
+    assert!(
+        !md.contains("@bob"),
+        "empty review summary should be omitted"
+    );
+    assert!(md.contains("### `a.rs:2` (outdated, staged resolve)"));
+    assert!(md.contains("**@reviewer1**:\n\nPlease clarify return value"));
+    assert!(md.contains("**Local draft reply**:\n\nRenamed in next commit."));
+    assert!(md.contains("_Local draft: marked to resolve._"));
+    assert!(
+        !md.contains("Already done"),
+        "resolved thread omitted by default"
+    );
+    assert!(md.contains(&format!("## Branch: `feat-b`\n\nSha: {sha_b}\n")));
+    assert!(md.contains("### `b.rs:1-2` (local draft)\n\nConsider returning a Result here."));
+
+    // `--all --cached` works offline and includes resolved threads too.
+    let out_all = run_ok(&mut fx.cmd(&["feedback", "export", "--cached", "--all"]))?;
+    let md_all = String::from_utf8(out_all.stdout)?;
+    assert!(md_all.contains("Already done"));
+    assert!(md_all.contains("Please address the naming and add a doc comment."));
+    assert!(md_all.contains("Consider returning a Result here."));
 
     Ok(())
 }

@@ -216,6 +216,17 @@ enum FeedbackAction {
         #[arg(long)]
         json: bool,
     },
+    /// Export review feedback (GitHub reviews/threads and local drafts) as Markdown to stdout
+    Export {
+        #[arg(short, long)]
+        revset: Option<String>,
+        /// Include resolved threads in addition to unresolved threads
+        #[arg(long)]
+        all: bool,
+        /// Use the last fetched local index (or active review stack) without querying GitHub
+        #[arg(long)]
+        cached: bool,
+    },
     /// Show all comments and local draft state for a thread (1-based index)
     Show {
         index: usize,
@@ -1238,7 +1249,7 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
                     repo: entry.pr.repo.clone(),
                     reviewer: entry.pr.reviewer.clone(),
                 };
-                let threads = client.fetch_review_threads(
+                let (reviews, threads) = client.fetch_review_feedback(
                     entry.pr.number,
                     &entry.pr.head_ref,
                     &entry.pr.head_sha,
@@ -1255,6 +1266,7 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
                         pr_title: entry.pr.title.clone(),
                         pr_url: entry.pr.url.clone(),
                         head_sha: entry.pr.head_sha.clone(),
+                        reviews,
                         threads,
                     }],
                 };
@@ -1358,6 +1370,45 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
             } else {
                 feedback_view::print_plain_summary(&index, &fb_dir, include_all);
             }
+            Ok(())
+        }
+        Some(FeedbackAction::Export {
+            revset,
+            all,
+            cached,
+        }) => {
+            let effective_revset = revset.as_deref().or(top_revset.as_deref());
+            let index = if *cached {
+                match feedback::load_index(&fb_dir)? {
+                    Some(index) => index,
+                    None => feedback::offline_review_stack_index(&state).context(
+                        "No cached feedback index; run `zed-pr-review feedback fetch` first",
+                    )?,
+                }
+            } else if cli.pr.is_none()
+                && cli.repo.is_none()
+                && effective_revset.is_none()
+                && review_stack::current_review(&root, &state)?.is_some()
+            {
+                feedback::fetch_review_stack_feedback(&root, &git_dir, &state)?
+            } else {
+                let client = Client::for_workspace(&root, cli.repo.as_deref())?;
+                let fetched =
+                    feedback::fetch_stack_feedback(&client, cli.pr.as_deref(), effective_revset)?;
+                feedback::save_index(&fb_dir, &fetched)?;
+                fetched
+            };
+            let include_all = *all || *top_all;
+            let feedback_drafts = feedback::load_draft_map(&fb_dir);
+            let local_comments =
+                feedback::load_local_review_drafts(&state, &index.host, &index.repo);
+            let markdown = feedback::render_export_markdown(
+                &index,
+                &feedback_drafts,
+                &local_comments,
+                include_all,
+            );
+            print!("{markdown}");
             Ok(())
         }
         Some(FeedbackAction::Show { index: idx, all }) => {
