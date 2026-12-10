@@ -21,7 +21,12 @@ Use direct `gh` commands and built-in file tools. Do not write custom scripts, t
 - Inspect workflows that write PR bodies, including callers of reusable workflows. Record their triggers and whether they can write neighboring PRs. If attachments are needed, check `gh pr edit --help` for the installed CLI's capabilities before assigning uploads.
 - Create task-local scratch space with built-in file tools and give each agent unique paths. If an ignored QA directory appears missing or empty in a file tool, confirm with read-only `ls -la` and exact-path reads before declaring the evidence unavailable.
 
-Do not change titles, bases, bookmarks/branches, commits, code, draft status, or reviewers unless explicitly requested. Use explicit repository and PR identities on every PR command. Do not check out branches to write descriptions. For local inspection in a jj repository, use `JJ_PAGER=cat jj --ignore-working-copy`.
+Do not change titles, bases, bookmarks/branches, commits, code, draft status, or reviewers unless explicitly requested. Use explicit repository and PR identities on every PR command. Do not check out branches to write descriptions.
+
+Check whether a `.jj` directory exists at the repository root:
+
+- **Never** run `git` in a `jj` repository, including read-only commands such as `git show`, `git diff`, `git log`, `git status`, or `git rev-parse`. When `.jj` is present, use `gh` and read-only `jj` commands (`JJ_PAGER=cat jj --ignore-working-copy file show`, `diff`, `log`, or `file list`) instead of `git`.
+- **Never** move or modify the user's `jj` working copy (`@`). Inspect files, diffs, or history at specific revisions with `JJ_PAGER=cat jj --ignore-working-copy file show -r <rev> <path>`, `JJ_PAGER=cat jj --ignore-working-copy diff -r <rev>` (or `--from <base> --to <head>`), or `JJ_PAGER=cat jj --ignore-working-copy log -r <revset>`.
 
 ## 2. Coordinator: fan out one agent per PR
 
@@ -34,6 +39,7 @@ The coordinator handles shared preparation and final reconciliation, not duplica
 Provide each agent with all of the following; an agent does not inherit the coordinator's conversation:
 
 - Repository, PR number, exact head branch, expected base branch and head SHA.
+- Whether the repository uses `jj` (`.jj` exists at the repository root). If it does, state explicitly: **never** run any `git` command (including read-only ones), **never** move or modify `@`, and use `gh` plus `JJ_PAGER=cat jj --ignore-working-copy ...` for any local repository inspection.
 - This skill, shared instructions, repository rules, and the relevant overview entry and QA section, with full paths or exact excerpts.
 - The user's exact common text, field values, section changes, test-marker wording, and screenshot requirements. Include the navigation placement decision and known automation risks.
 - The minimal Test Plan contract from section 4: a marker describes actual test changes, not execution; screenshots have brief plain-text orientations above them; agent-process filler is prohibited. These are firm limits, not optional guidance. Leave a required heading empty when neither tests nor screenshots qualify, while preserving substantive author verification unless replacement was requested. Keep detailed findings in recovery files or the report to the user, and retain genuine failures or material limitations briefly beside the relevant evidence. Do not add contradictory requirements from shared QA notes.
@@ -47,7 +53,7 @@ Each assignment is: **read → inspect → draft → fresh-read → update → r
 ## 3. Agent: complete the assigned PR
 
 1. Read the live PR body and metadata with `gh pr view`. Save the original body. Confirm the repository, PR number, and exact branch match the assignment.
-2. Inspect `gh pr diff` against this PR's own base, not cumulatively against the stack's root. Check source changes, actual test changes, and migrations; filenames and titles alone are insufficient. Read generated lockfiles structurally when appropriate and record significant inspection gaps in recovery files or the report to the user. Include a gap beside PR evidence only when it materially limits that evidence. For local inspection, a revision diff is sufficient only for a one-revision PR; otherwise compare the actual base and head.
+2. Inspect `gh pr diff` against this PR's own base, not cumulatively against the stack's root. Check source changes, actual test changes, and migrations; filenames and titles alone are insufficient. Read generated lockfiles structurally when appropriate and record significant inspection gaps in recovery files or the report to the user. Include a gap beside PR evidence only when it materially limits that evidence. For local inspection, a revision diff is sufficient only for a one-revision PR; otherwise compare the actual base and head. In a `jj` repository, never run `git`; use `JJ_PAGER=cat jj --ignore-working-copy diff --from <base> --to <head>` or `JJ_PAGER=cat jj --ignore-working-copy file show -r <rev> <path>` without touching `@`.
 3. Draft the body using the content, screenshot, and metadata rules below. Save the proposed body with built-in file tools. Review the intended changes before publication; do not require a separate coordinator approval unless the user requested one.
 4. Immediately before writing, re-read the body and head/base. Start from that fresh body, retaining its current generated navigation and dependencies. Compare original, intended, and live text; apply nonconflicting edits and preserve intervening human changes. Report conflicting human edits rather than restoring the earlier proposal over them. If the head or base changed, inspect the current diff and reassess the description, test marker, and QA evidence before proceeding. Report drift; never restore an old branch or base to fit the assignment.
 5. Update only this PR with `gh pr edit`, an explicit repository/PR, and `--body-file`. Use supported attachment flags when needed. Use bounded command timeouts, not shell-interpolated Markdown or terminal commands that create/edit body files. Skip a write when the live body already meets the requirements.
