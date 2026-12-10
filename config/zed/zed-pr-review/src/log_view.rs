@@ -2,7 +2,7 @@
 //! change of working-copy identity brings @ back into view automatically.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -40,6 +40,7 @@ struct PrLinkSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HitTarget {
     Revision(Revision),
+    Bookmark(String),
     PrLink(PrLink),
 }
 
@@ -296,10 +297,16 @@ impl View {
         }
         let doc_row = row + self.top;
         let doc_col = column + self.left;
-        if let Some(revision) = self.snapshot.as_ref()?.revisions.iter().find_map(|span| {
+        let snapshot = self.snapshot.as_ref()?;
+        if let Some(revision) = snapshot.revisions.iter().find_map(|span| {
             (span.row == doc_row && span.columns.contains(&doc_col)).then(|| span.revision.clone())
         }) {
             return Some(HitTarget::Revision(revision));
+        }
+        if let Some(name) = snapshot.bookmarks.iter().find_map(|span| {
+            (span.row == doc_row && span.columns.contains(&doc_col)).then(|| span.name.clone())
+        }) {
+            return Some(HitTarget::Bookmark(name));
         }
         self.pr_link_spans.iter().find_map(|span| {
             (span.row == doc_row && span.columns.contains(&doc_col))
@@ -345,7 +352,7 @@ fn worker(root: &Path) -> Result<(mpsc::Sender<Job>, mpsc::Receiver<Reply>)> {
     std::thread::Builder::new()
         .name("jj-log".into())
         .spawn(move || {
-            let mut cached_aliases: Option<(String, String)> = None;
+            let mut cached_aliases: Option<log_data::LogAliases> = None;
             let mut last_raw: Option<log_data::RawLogOutput> = None;
             while let Ok(job) = jobs.recv() {
                 let reply = match job {
@@ -478,13 +485,29 @@ fn draw(
                     }
                 }
             }
+            for span in &snapshot.bookmarks {
+                if span.row < view.top || span.row >= view.top + view.height {
+                    continue;
+                }
+                let style = Style::default().add_modifier(Modifier::UNDERLINED);
+                for column in
+                    span.columns.start.max(view.left)..span.columns.end.min(view.left + view.width)
+                {
+                    if let Some(cell) = frame.buffer_mut().cell_mut((
+                        body.x + (column - view.left) as u16,
+                        body.y + (span.row - view.top) as u16,
+                    )) {
+                        cell.set_style(style);
+                    }
+                }
+            }
         }
         if area.height >= 2 {
             frame.render_widget(Paragraph::new(plain_status(status)),
                 Rect::new(area.x, area.y + area.height - 2, area.width, 1));
         }
         if area.height >= 3 {
-            frame.render_widget(Paragraph::new("Click ID: edit · Click #PR / o: open PR · j/k/wheel: scroll · Tab/Enter: select/edit · @: current · r: refresh · q: quit")
+            frame.render_widget(Paragraph::new("Click ID: edit · Click bookmark: copy · Click #PR / o: open PR · j/k/wheel: scroll · Tab/Enter: select/edit · @: current · r: refresh · q: quit")
                 .style(Style::default().fg(Color::DarkGray)),
                 Rect::new(area.x, area.y + area.height - 1, area.width, 1));
         }
@@ -537,6 +560,53 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
         let _ = c.wait();
     }
     Ok(())
+}
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+
+    let mut last_error = None;
+    for &(program, args) in candidates {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(text.as_bytes())
+                        .with_context(|| format!("Failed to write to {program}"))?;
+                }
+                let status = child
+                    .wait()
+                    .with_context(|| format!("Failed waiting for {program}"))?;
+                ensure!(status.success(), "{program} exited with {status}");
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to launch {program}"));
+            }
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).context("No clipboard command found"),
+        None => bail!("No clipboard command available"),
+    }
 }
 
 /// Requires a terminal on stdin and stdout. The caller retains one-shot output
@@ -714,6 +784,7 @@ pub fn run(root: &Path) -> Result<()> {
         }
         let event = event::read()?;
         let mut target = None;
+        let mut copy_bookmark = None;
         let mut open_link = None;
         match event {
             Event::Resize(_, _) => {
@@ -784,6 +855,7 @@ pub fn run(root: &Path) -> Result<()> {
                     MouseEventKind::Up(MouseButton::Left) => {
                         match click.release(mouse.column, mouse.row, hit) {
                             Some(HitTarget::Revision(rev)) => target = Some(rev),
+                            Some(HitTarget::Bookmark(name)) => copy_bookmark = Some(name),
                             Some(HitTarget::PrLink(link)) => open_link = Some(link),
                             None => {}
                         }
@@ -813,6 +885,13 @@ pub fn run(root: &Path) -> Result<()> {
                 }
             }
             _ => {}
+        }
+        if let Some(name) = copy_bookmark.filter(|_| !quit) {
+            dirty = true;
+            status = match copy_to_clipboard(&name) {
+                Ok(()) => format!("Copied bookmark {name} to clipboard."),
+                Err(error) => format!("Cannot copy bookmark {name}: {error:#}"),
+            };
         }
         if let Some(link) = open_link.filter(|_| !quit) {
             dirty = true;
@@ -871,6 +950,7 @@ mod tests {
                     },
                 })
                 .collect(),
+            bookmarks: Vec::new(),
             pr_links: HashMap::new(),
         }
     }
@@ -1127,5 +1207,56 @@ mod tests {
         v.scroll(0, 20);
         assert_eq!(v.left, 2);
         assert_eq!(v.hit(2, 9), Some(HitTarget::PrLink(own_link)));
+    }
+
+    #[test]
+    fn bookmark_hit_testing_and_click_requires_same_bookmark() {
+        let mut v = view();
+        let mut snap = snapshot(&[0, 1], 0);
+        snap.lines[0] = Line::from("o change 0 stefan/my-feat* main@origin");
+        snap.bookmarks = vec![
+            log_data::BookmarkSpan {
+                row: 0,
+                columns: 11..26,
+                name: "stefan/my-feat".into(),
+            },
+            log_data::BookmarkSpan {
+                row: 0,
+                columns: 27..38,
+                name: "main".into(),
+            },
+        ];
+        v.apply(snap);
+
+        assert!(v.hit(0, 10).is_none());
+        assert_eq!(
+            v.hit(0, 11),
+            Some(HitTarget::Bookmark("stefan/my-feat".into()))
+        );
+        assert_eq!(
+            v.hit(0, 25),
+            Some(HitTarget::Bookmark("stefan/my-feat".into()))
+        );
+        assert!(v.hit(0, 26).is_none());
+        assert_eq!(v.hit(0, 27), Some(HitTarget::Bookmark("main".into())));
+        assert_eq!(v.hit(0, 37), Some(HitTarget::Bookmark("main".into())));
+        assert!(v.hit(0, 38).is_none());
+
+        // Horizontal scroll still maps bookmark columns accurately.
+        v.left = 10;
+        assert_eq!(
+            v.hit(0, 1),
+            Some(HitTarget::Bookmark("stefan/my-feat".into()))
+        );
+        assert_eq!(v.hit(0, 17), Some(HitTarget::Bookmark("main".into())));
+
+        // Click requires pressing and releasing on the same bookmark at the same cell.
+        let mut click = Click::default();
+        let first = HitTarget::Bookmark("stefan/my-feat".into());
+        let second = HitTarget::Bookmark("main".into());
+        click.press(1, 0, Some(first.clone()));
+        assert!(click.release(1, 0, Some(second)).is_none());
+        click.press(1, 0, Some(first.clone()));
+        assert_eq!(click.release(1, 0, Some(first.clone())), Some(first));
     }
 }

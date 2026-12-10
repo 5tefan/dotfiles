@@ -54,12 +54,28 @@ pub struct RevisionSpan {
     pub revision: Revision,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkSpan {
+    pub row: usize,
+    /// Zero-based, half-open terminal display columns, not byte or character indices.
+    pub columns: Range<usize>,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookmarkPayload {
+    name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub lines: Vec<Line<'static>>,
     /// Includes immutable revisions and each visible occurrence of an ID.
     /// Use `revision.change_id` for anchors; `commit_id` changes after snapshots.
     pub revisions: Vec<RevisionSpan>,
+    /// Visible bookmark spans, with each bookmark's bare name (without `*` or `@remote`).
+    pub bookmarks: Vec<BookmarkSpan>,
     /// PR links known locally from the active review stack, keyed by `change_id`.
     pub pr_links: HashMap<String, PrLink>,
 }
@@ -68,6 +84,7 @@ const CHANGE_ALIAS: &str = "format_short_change_id_with_change_offset(commit)";
 const ORIGINAL_ALIAS: &str = "__zed_pr_log_original_change_id(commit)";
 const ROOT_ALIAS: &str = "format_root_commit(root)";
 const ROOT_ID_ALIAS: &str = "__zed_pr_log_root_change_id(root)";
+const BOOKMARKS_ALIAS: &str = "format_commit_bookmarks(commit)";
 const HIDDEN_ALIASES: &[&str] = &[
     "format_short_signature(signature)",
     "format_short_signature_oneline(signature)",
@@ -142,23 +159,45 @@ fn next_osc_nonce() -> String {
     format!("{:016x}{:016x}", h1.finish(), h2.finish())
 }
 
-pub(crate) fn load_aliases(root: &Path) -> Result<(String, String)> {
-    let original = template_alias(root, CHANGE_ALIAS)?;
-    let root_format = template_alias(root, ROOT_ALIAS)?;
-    Ok((original, root_format))
+pub(crate) struct LogAliases {
+    change: String,
+    root: String,
+    bookmarks: Option<String>,
 }
 
-pub(crate) fn load_with_aliases(root: &Path, aliases: &(String, String)) -> Result<RawLogOutput> {
-    let (original, root_format) = aliases;
+pub(crate) fn load_aliases(root: &Path) -> Result<LogAliases> {
+    let change = template_alias(root, CHANGE_ALIAS)?;
+    let root_format = template_alias(root, ROOT_ALIAS)?;
+    let bookmarks = template_alias(root, BOOKMARKS_ALIAS).ok();
+    Ok(LogAliases {
+        change,
+        root: root_format,
+        bookmarks,
+    })
+}
+
+pub(crate) fn load_with_aliases(root: &Path, aliases: &LogAliases) -> Result<RawLogOutput> {
     let nonce = next_osc_nonce();
     // The built-in root formatter bypasses CHANGE_ALIAS. Preserve its short-ID
     // expression verbatim, rather than imposing the normal commit's offset format.
     let root_id = "format_short_change_id(root.change_id())";
-    let instrumented_root = root_format.replace(root_id, "__zed_pr_log_root_change_id(root)");
+    let instrumented_root = aliases
+        .root
+        .replace(root_id, "__zed_pr_log_root_change_id(root)");
     let mut command = jj(root, true);
-    command.args(["--config", &alias_config(ORIGINAL_ALIAS, original)?]);
+    command.args(["--config", &alias_config(ORIGINAL_ALIAS, &aliases.change)?]);
     for alias in HIDDEN_ALIASES {
         command.args(["--config", &alias_config(alias, r#""""#)?]);
+    }
+    if aliases
+        .bookmarks
+        .as_deref()
+        .is_some_and(|template| template.trim() == "commit.bookmarks()")
+    {
+        command.args([
+            "--config",
+            &alias_config(BOOKMARKS_ALIAS, &linked_bookmarks(&nonce))?,
+        ]);
     }
     command.args([
         "--config",
@@ -421,6 +460,12 @@ fn linked(argument: &str, body: &str, nonce: &str) -> String {
     )
 }
 
+fn linked_bookmarks(nonce: &str) -> String {
+    format!(
+        r#"commit.bookmarks().map(|b| raw_escape_sequence("\e]8;;jj-log:{nonce}:bookmark:" ++ json({{"name" => b.name()}}) ++ "\e\\") ++ b ++ raw_escape_sequence("\e]8;;\e\\"))"#
+    )
+}
+
 fn alias_config(name: &str, template: &str) -> Result<String> {
     // JSON string quoting is also valid TOML basic-string quoting here. Do not
     // trim/parse/reconstruct the original template: preserve custom coalescing.
@@ -509,15 +554,21 @@ fn parse_with_nonce(bytes: &[u8], nonce: Option<&str>) -> Snapshot {
     terminal.snapshot
 }
 
+#[derive(Clone, Debug)]
+enum ActiveLink {
+    Revision(Revision),
+    Bookmark(String),
+}
+
 struct LogParser {
     snapshot: Snapshot,
     text: String,
     buffer: String,
     spans: Vec<Span<'static>>,
     style: Style,
-    active: Option<Revision>,
+    active: Option<ActiveLink>,
     link_start: usize,
-    links: Vec<(Range<usize>, Revision)>,
+    links: Vec<(Range<usize>, ActiveLink)>,
     carriage_return: bool,
     osc_prefix: Option<Vec<u8>>,
 }
@@ -528,6 +579,7 @@ impl Default for LogParser {
             snapshot: Snapshot {
                 lines: Vec::new(),
                 revisions: Vec::new(),
+                bookmarks: Vec::new(),
                 pr_links: HashMap::new(),
             },
             text: String::new(),
@@ -552,11 +604,11 @@ impl LogParser {
     }
 
     fn flush_link(&mut self) {
-        if let Some(revision) = &self.active
+        if let Some(link) = &self.active
             && self.link_start < self.text.len()
         {
             self.links
-                .push((self.link_start..self.text.len(), revision.clone()));
+                .push((self.link_start..self.text.len(), link.clone()));
         }
         self.link_start = self.text.len();
     }
@@ -565,17 +617,28 @@ impl LogParser {
         self.flush_link();
         self.flush_text();
         let row = self.snapshot.lines.len();
-        for (bytes, revision) in self.links.drain(..) {
+        for (bytes, link) in self.links.drain(..) {
             // Whole-prefix widths handle combining marks and emoji ZWJ sequences,
             // including sequences split by SGR labels. Per-char widths do not.
             let start = self.text[..bytes.start].width();
             let end = self.text[..bytes.end].width();
             if start < end {
-                self.snapshot.revisions.push(RevisionSpan {
-                    row,
-                    columns: start..end,
-                    revision,
-                });
+                match link {
+                    ActiveLink::Revision(revision) => {
+                        self.snapshot.revisions.push(RevisionSpan {
+                            row,
+                            columns: start..end,
+                            revision,
+                        });
+                    }
+                    ActiveLink::Bookmark(name) => {
+                        self.snapshot.bookmarks.push(BookmarkSpan {
+                            row,
+                            columns: start..end,
+                            name,
+                        });
+                    }
+                }
             }
         }
         self.snapshot
@@ -686,11 +749,20 @@ impl Perform for LogParser {
             return;
         }
         if let Some(prefix) = self.osc_prefix.as_deref()
-            && let Some(json) = params[2].strip_prefix(prefix)
-            && let Ok(revision) = serde_json::from_slice::<Revision>(json)
-            && validate_identity(&revision).is_ok()
+            && let Some(payload) = params[2].strip_prefix(prefix)
         {
-            self.active = Some(revision);
+            if let Some(json) = payload.strip_prefix(b"bookmark:") {
+                if let Ok(bookmark) = serde_json::from_slice::<BookmarkPayload>(json)
+                    && !bookmark.name.is_empty()
+                    && !bookmark.name.chars().any(char::is_control)
+                {
+                    self.active = Some(ActiveLink::Bookmark(bookmark.name));
+                }
+            } else if let Ok(revision) = serde_json::from_slice::<Revision>(payload)
+                && validate_identity(&revision).is_ok()
+            {
+                self.active = Some(ActiveLink::Revision(revision));
+            }
         }
     }
 
@@ -788,6 +860,13 @@ mod tests {
                 "change_id": revision.change_id, "commit_id": revision.commit_id,
                 "immutable": revision.immutable, "current": revision.current, "divergent": revision.divergent,
             })
+        )
+    }
+
+    fn open_bookmark(name: &str) -> String {
+        format!(
+            "\x1b]8;;jj-log:{TEST_NONCE}:bookmark:{}\x1b\\",
+            serde_json::json!({ "name": name })
         )
     }
 
@@ -910,6 +989,50 @@ mod tests {
         assert_eq!(snapshot.revisions.len(), 1);
         assert_eq!(snapshot.revisions[0].columns, 0..2);
         assert!(!text(&snapshot)[0].chars().any(char::is_control));
+    }
+
+    #[test]
+    fn bookmark_links_parse_columns_and_reject_invalid_payloads() {
+        let rev = revision();
+        let snapshot = parse(
+            format!(
+                "@ {}kkkk{CLOSE} \x1b[38;5;13m{}stefan/feat*{CLOSE} {}main@origin{CLOSE}\x1b[39m\n",
+                open(&rev),
+                open_bookmark("stefan/feat"),
+                open_bookmark("main"),
+            )
+            .as_bytes(),
+        );
+        assert_eq!(text(&snapshot), ["@ kkkk stefan/feat* main@origin"]);
+        assert_eq!(snapshot.revisions.len(), 1);
+        assert_eq!(snapshot.revisions[0].columns, 2..6);
+        assert_eq!(
+            snapshot.bookmarks,
+            vec![
+                BookmarkSpan {
+                    row: 0,
+                    columns: 7..19,
+                    name: "stefan/feat".into(),
+                },
+                BookmarkSpan {
+                    row: 0,
+                    columns: 20..31,
+                    name: "main".into(),
+                },
+            ]
+        );
+
+        // Forged nonce, empty name, control chars, or extra fields must be rejected.
+        for bad in [
+            format!("\x1b]8;;jj-log:wrongnonce:bookmark:{{\"name\":\"ok\"}}\x1b\\ok{CLOSE}"),
+            format!("{}{CLOSE}", open_bookmark("")),
+            format!("{}x{CLOSE}", open_bookmark("bad\nname")),
+            format!(
+                "\x1b]8;;jj-log:{TEST_NONCE}:bookmark:{{\"name\":\"ok\",\"extra\":1}}\x1b\\ok{CLOSE}"
+            ),
+        ] {
+            assert!(parse(bad.as_bytes()).bookmarks.is_empty());
+        }
     }
 
     #[test]
@@ -1086,6 +1209,19 @@ mod tests {
             let id = linked_text(&snapshot, span);
             !id.is_empty() && span.revision.change_id.starts_with(&id)
         }));
+        assert_eq!(snapshot.bookmarks.len(), 1);
+        assert_eq!(snapshot.bookmarks[0].name, "demo-bm");
+        let bm_line = &text(&snapshot)[snapshot.bookmarks[0].row];
+        let bm_rendered: String = bm_line
+            .char_indices()
+            .filter(|(byte, _)| {
+                snapshot.bookmarks[0]
+                    .columns
+                    .contains(&bm_line[..*byte].width())
+            })
+            .map(|(_, ch)| ch)
+            .collect();
+        assert_eq!(bm_rendered, "demo-bm");
         let alias_key = format!("template-aliases.{}", serde_json::to_string(CHANGE_ALIAS)?);
         let custom = format!("label(\"error\", ({original_alias}))");
         command(root, &["config", "set", "--repo", &alias_key, &custom])?;
