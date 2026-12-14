@@ -1,6 +1,6 @@
 ---
 name: stefan-stack-qa
-description: Stefan's QA process for a stack of jj revisions in the compa repo. It builds and serves each revision on its own, seeds realistic data, and captures 1440×900 screenshots per bookmark into scratch/<name>/<bookmark>/. It writes STACK.md (how each revision fits the stack), CATALOG.md (one plain-English caption per image, used verbatim in PR test plans), and a report of findings. Use when asked for QA screenshots, a QA report, PR test-plan images or captions, or to check a stack's UI revision by revision.
+description: Stefan's QA process for a stack of jj revisions in the compa repo. It builds and serves each revision on its own, seeds realistic data, and captures 1440×900 screenshots per bookmark into scratch/<name>/<bookmark>/. It writes STACK.md (how each revision fits the stack), CATALOG.md (one plain-English caption per image, used verbatim in PR test plans), HTML renderings of both (STACK.html and CATALOG.html), and a report of findings. Use when asked for QA screenshots, a QA report, PR test-plan images or captions, or to check a stack's UI revision by revision.
 ---
 
 # Stefan's stack QA
@@ -15,7 +15,9 @@ itself.
 ```
 scratch/<name>/
   STACK.md                 # every revision in the stack, how it fits
+  STACK.html               # HTML rendering of STACK.md
   CATALOG.md               # every kept image + the caption that goes above it in the PR
+  CATALOG.html             # HTML rendering of CATALOG.md, with inline thumbnails
   report.md                # how the shots were made, findings, limitations
   report.html              # same, with inline thumbnails (optional)
   seed_*.py, capture_*.mjs, serve_rev.sh   # reproducible tooling
@@ -50,8 +52,8 @@ start from its summaries and keep the two consistent.
   revision above needs it, not how it's implemented. Write it from the
   revision's diff and description.
 - Get PR numbers from the bookmark's GitHub PR if known; otherwise leave "—".
-- Regenerate the table when the stack changes (inserted `N.5`, dropped or merged
-  revisions), and mark merged revisions "merged".
+- Regenerate the table and `STACK.html` when the stack changes (inserted `N.5`,
+  dropped or merged revisions), and mark merged revisions "merged".
 
 ## CATALOG.md
 
@@ -74,10 +76,12 @@ only the PR in front of them.
 - Image paths are relative to `scratch/<name>/`.
 - Write the description while inspecting (step 5): open the image next to the
   revision's diff and say what feature the image shows.
-- Update the catalog whenever images are added, deleted or recaptured.
+- Update `CATALOG.md` and `CATALOG.html` whenever images are added, deleted or
+  recaptured.
 - When a fix changes a captured screen, recapture the affected images and
-  update CATALOG.md, report.md and any PR description drafts that mention the
-  bug. Tell Stefan exactly which images to re-upload to which PRs.
+  update `CATALOG.md`, `CATALOG.html`, `report.md` and any PR description drafts
+  that mention the bug. Tell Stefan exactly which images to re-upload to which
+  PRs.
 
 ### Writing descriptions
 
@@ -96,6 +100,24 @@ only the PR in front of them.
 - Bad: "Supplied stack-tip QA in throwaway qa_xtenant with fake users shows the
   Users admin entry; not rerun here and does not verify migration execution."
   Good: "New internal cross tenant data access approvers shows up in admin".
+
+## HTML renderings
+
+Generate `STACK.html` from `STACK.md` and `CATALOG.html` from `CATALOG.md` as
+self-contained HTML files in `scratch/<name>/`.
+
+- Render the markdown with Python-Markdown via
+  `uv run --no-project --with markdown` (using the `tables` extension) and inline
+  CSS, with no external stylesheets or scripts.
+- Keep `STACK.md` and `CATALOG.md` as the source of truth, and regenerate the
+  HTML files whenever the markdown changes.
+- In `STACK.html`, link each revision's screenshot count to its section or rows
+  in `CATALOG.html` (for example `CATALOG.html#<bookmark>`).
+- In `CATALOG.html`, add anchors per revision (`id="<bookmark>"`) and render
+  each image path as an inline thumbnail (`<img src="<relative-path>">`) wrapped
+  in a link to the full-size PNG, alongside the verbatim description.
+- Check that both HTML files open cleanly, with valid tables and working
+  relative image paths.
 
 ## Process
 
@@ -201,9 +223,8 @@ Found:
 ```
 
 - Provenance, staleness and limitations belong here, never in CATALOG.md.
-- Optionally render `report.html` with thumbnails and the catalog descriptions
-  (Python-Markdown via `uv run --no-project --with markdown`), and check it
-  renders.
+- Generate `STACK.html` and `CATALOG.html` (and optionally `report.html` with
+  thumbnails and the catalog descriptions), and check that they render.
 
 ### 7. PR test plan
 

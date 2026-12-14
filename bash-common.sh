@@ -29,3 +29,4 @@ export WWW_HOME="https://duckduckgo.com/lite"
 source $HOME/.z.sh
 
 [ -d ~/.cargo/bin ] && export PATH=$PATH:~/.cargo/bin
+[ -d ~/.config/zed/zed-pr-review/target/release ] && export PATH=$PATH:~/.config/zed/zed-pr-review/target/release

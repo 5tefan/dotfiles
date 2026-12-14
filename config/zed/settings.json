@@ -229,7 +229,10 @@
           "always_allow": [
             // Shell & Unix utilities
             {
-              "pattern": "^(ls|cat|rg|grep|fd|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp|sleep|command|date|test)\\b",
+              "pattern": "^(ls|cat|rg|grep|fd|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp|sleep|command|date)\\b",
+            },
+            {
+              "pattern": "^(test|true|false)\\b",
             },
             {
               "pattern": "^(sed|awk|find|nl)\\b",
@@ -240,7 +243,7 @@
 
             // Version control & GitHub
             {
-              "pattern": "^(JJ_PAGER=cat\\s+)?jj\\s+(?:--version$|(?:(?:--no-pager|--ignore-working-copy)\\s+)*(?:new|status|log|desc|describe|diff|edit|squash|split|resolve|file|op log|bookmark|absorb)\\b)",
+              "pattern": "^(JJ_PAGER=cat\\s+)?jj\\s+(?:--version$|(?:(?:--no-pager|--ignore-working-copy)\\s+)*(?:new|status|log|desc|describe|diff|edit|squash|split|show|resolve|restore|rebase|file|op log|bookmark|absorb)\\b)",
             },
             {
               "pattern": "^(?:/Users/stefan/\\.cargo/bin/)?jj-pr-status\\b",
@@ -249,12 +252,12 @@
               "pattern": "^gh\\s+(pr|repo|run|api)(\\s|$)",
             },
             {
-              "pattern": "^~/.config/zed/zed-pr-review/target/release/zed-pr-review\\b",
+              "pattern": "^(~/.config/zed/zed-pr-review/target/release/)?zed-pr-review\\b",
             },
 
             // Language toolchains
             {
-              "pattern": "^(/usr/bin/)?python3\\b",
+              "pattern": "^(/usr/bin/|\\.venv/bin/)?python3?\\b",
             },
             {
               "pattern": "^(ruff|mypy)\\b",
@@ -263,7 +266,7 @@
               "pattern": "^(cargo|rustfmt)\\s",
             },
             {
-              "pattern": "^(?:yarn\\s+(?:tsc|lint|test)|npx\\s+(?:tsc|lint))(\\s|$)",
+              "pattern": "^(yarn|npx)\\s",
             },
             {
               "pattern": "^(swift|xcode-select)\\b",
@@ -280,7 +283,7 @@
               "pattern": "^source\\s+\\.venv/bin/activate\\b",
             },
             {
-              "pattern": "^\\./manage\\.py\\b",
+              "pattern": "^(?:doppler run(?:\\s+(?:--project\\s+[A-Za-z0-9_-]+|--config\\s+dev_[A-Za-z0-9_-]+))*\\s+--\\s+)?(?:(?:env\\s+)?DJANGO_SETTINGS_MODULE=[A-Za-z0-9_.]+\\s+)?(?:\\./manage\\.py|\\.venv/bin/(?:python3?\\s+(?:-m\\s+django|(?:\\./)?manage\\.py)|mypy|ruff))\\b",
             },
             {
               "pattern": "^bin/(format|ci)\\b",

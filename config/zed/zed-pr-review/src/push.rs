@@ -13,6 +13,8 @@ use crate::review_stack::BOOKMARK_PREFIX;
 
 const INTERNAL_BOOKMARK_PREFIX: &str = "zed-pr-review/";
 const MAX_TITLE_CHARS: usize = 70;
+/// GitHub repository rulesets commonly cap ref updates per push (for example, at 5).
+const MAX_PUSH_BATCH_SIZE: usize = 5;
 
 const COMMIT_TEMPLATE: &str = r#"json({
     "commit_id" => commit_id,
@@ -425,10 +427,12 @@ pub fn run(client: &Client, opts: &PushOptions) -> Result<PushReport> {
             .iter()
             .map(|(item, _)| item.bookmark.as_str())
             .collect();
-        if !opts.json {
-            println!("Pushing {} to origin", bookmarks.join(", "));
-        }
-        push_bookmarks(&client.root, &bookmarks, opts.allow_empty_description)?;
+        push_bookmarks(
+            &client.root,
+            &bookmarks,
+            opts.allow_empty_description,
+            !opts.json,
+        )?;
 
         // Verify remote refs are up to date before creating or retargeting PRs.
         let updated_origin = read_origin_bookmarks(&client.root, true)?;
@@ -1268,24 +1272,44 @@ fn read_commits(root: &Path, revset: &str, ignore_wc: bool) -> Result<Vec<Commit
     Ok(commits)
 }
 
-fn push_bookmarks(root: &Path, bookmarks: &[&str], allow_empty_description: bool) -> Result<()> {
+fn push_bookmarks(
+    root: &Path,
+    bookmarks: &[&str],
+    allow_empty_description: bool,
+    verbose: bool,
+) -> Result<()> {
     if bookmarks.is_empty() {
         return Ok(());
     }
-    let mut args = vec!["git", "push", "--remote", "origin"];
-    for bookmark in bookmarks {
-        args.push("--bookmark");
-        args.push(bookmark);
+    let batches: Vec<&[&str]> = bookmarks.chunks(MAX_PUSH_BATCH_SIZE).collect();
+    let total_batches = batches.len();
+    for (index, batch) in batches.into_iter().enumerate() {
+        if verbose {
+            if total_batches == 1 {
+                println!("Pushing {} to origin", batch.join(", "));
+            } else {
+                println!(
+                    "Pushing batch {}/{total_batches} ({}) to origin",
+                    index + 1,
+                    batch.join(", ")
+                );
+            }
+        }
+        let mut args = vec!["git", "push", "--remote", "origin"];
+        for bookmark in batch {
+            args.push("--bookmark");
+            args.push(bookmark);
+        }
+        if allow_empty_description {
+            args.push("--allow-empty-description");
+        }
+        run_jj(
+            root,
+            true,
+            &args,
+            &format!("push {} bookmark(s) to origin", batch.len()),
+        )?;
     }
-    if allow_empty_description {
-        args.push("--allow-empty-description");
-    }
-    run_jj(
-        root,
-        true,
-        &args,
-        &format!("push {} bookmark(s) to origin", bookmarks.len()),
-    )?;
     Ok(())
 }
 

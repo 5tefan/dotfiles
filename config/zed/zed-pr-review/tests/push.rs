@@ -721,3 +721,53 @@ fn refuses_conflicts_and_ambiguous_multi_bookmark() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn push_batches_bookmarks_to_respect_remote_ref_limit() -> Result<()> {
+    let fx = PushFixture::new()?;
+
+    // Enforce a GitHub-style remote rule rejecting pushes that update more than 5 refs.
+    let hook_path = fx.server.join("hooks/pre-receive");
+    write_executable(
+        &hook_path,
+        r#"#!/bin/sh
+count=0
+while IFS= read -r _line; do
+    count=$((count + 1))
+done
+if [ "$count" -gt 5 ]; then
+    echo "Pushes can not update more than 5 branches or tags." >&2
+    exit 1
+fi
+"#,
+    )?;
+
+    let mut parent = "main".to_owned();
+    for i in 1..=7 {
+        let bookmark = format!("stefan/stack{i}");
+        fx.add_commit(
+            &parent,
+            &format!("f{i}.txt"),
+            &format!("content {i}\n"),
+            &format!("Commit {i}"),
+            &bookmark,
+        )?;
+        parent = bookmark;
+    }
+
+    let out = fx.run_push(&["-r", "main..stefan/stack7", "--json"])?;
+    assert!(
+        out.status.success(),
+        "push failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let stack = report["stack"].as_array().unwrap();
+    assert_eq!(stack.len(), 7);
+    assert_eq!(stack[0]["bookmark"], "stefan/stack1");
+    assert_eq!(stack[0]["base"], "main");
+    assert_eq!(stack[6]["bookmark"], "stefan/stack7");
+    assert_eq!(stack[6]["base"], "stefan/stack6");
+    Ok(())
+}
