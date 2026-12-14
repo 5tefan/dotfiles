@@ -775,13 +775,17 @@ fn pagination_and_enterprise_host_are_preserved() -> Result<()> {
 }
 
 #[test]
-fn stale_parent_base_relationships_are_rejected() -> Result<()> {
+fn lagging_child_base_sha_is_accepted() -> Result<()> {
     let parent = pr(1, "topic", "main", 11, 1);
     let current = pr(2, "next", "topic", 20, 10);
-    rejected(
-        plan(&current, vec![vec![parent, current.clone()]], vec![]),
-        "Stale stack relationship",
-    )
+    let result = success(plan(
+        &current,
+        vec![vec![parent.clone(), current.clone()]],
+        vec![parent, current.clone()],
+    ))?;
+    assert_eq!(result["current"], 2);
+    assert_eq!(result["parent"], 1);
+    Ok(())
 }
 
 #[test]
@@ -1205,9 +1209,8 @@ fn stale_future_corrupt_and_invalid_cached_graphs_are_read_only_misses() -> Resu
         json!({"replace": [["/entries/1/pr/author", "bad login"]]}),
         json!({"replace": [["/entries/1/base_repo", "elsewhere/widgets"]]}),
         json!({"replace": [["/entries/1/base_ref", "bad ref"]]}),
-        // A disconnected node, stale edge, cycle, and ambiguous parent.
+        // A disconnected node, cycle, and ambiguous parent.
         json!({"replace": [["/entries/1/base_ref", "main"]]}),
-        json!({"replace": [["/entries/1/pr/base_sha", oid(11)]]}),
         json!({"replace": [["/entries/1/pr/head_ref", "one"], ["/entries/1/pr/base_sha", oid(20)]]}),
         json!({"append": {
             "pr": pin(&pr(3, "one", "main", 10, 1), HOST),

@@ -344,9 +344,7 @@ impl Stack {
             (&fresh_current, &fresh_target)
         };
         ensure!(
-            parent.pr.head_repo == child.base_repo
-                && parent.pr.head_ref == child.base_ref
-                && parent.pr.head_sha == child.pr.base_sha,
+            parent.pr.head_repo == child.base_repo && parent.pr.head_ref == child.base_ref,
             "Selected stack relationship changed; retry"
         );
         ensure!(
@@ -613,12 +611,9 @@ impl Stack {
                 candidates.len() <= 1,
                 "Ambiguous stack parent for PR #{number}; retry after resolving duplicate head branches"
             );
-            for parent in candidates {
-                ensure!(
-                    entries[parent].pr.head_sha == entry.pr.base_sha,
-                    "Stale stack relationship: parent PR #{parent} head does not equal PR #{number} base; retry"
-                );
-            }
+            // Do not require `parent.head_sha == entry.base_sha`: GitHub updates
+            // a child PR's `base.sha` lazily when its base branch advances, and
+            // `review_stack::open_stack` handles child PRs behind their parent.
             for head in &deleted {
                 // A deleted repository cannot establish exact head identity. Do
                 // not guess if its surviving ref could be this node's parent.
