@@ -1343,9 +1343,29 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
             };
             let include_all = *all || *top_all;
             if *json {
+                let reviews: Vec<Value> = index
+                    .groups
+                    .iter()
+                    .flat_map(|g| {
+                        g.reviews
+                            .iter()
+                            .filter(|r| !r.body.trim().is_empty())
+                            .map(move |r| {
+                                json!({
+                                    "bookmark": g.bookmark,
+                                    "change_id": g.change_id,
+                                    "commit_id": g.commit_id,
+                                    "pr_number": g.pr_number,
+                                    "pr_url": g.pr_url,
+                                    "head_sha": g.head_sha,
+                                    "review": r,
+                                })
+                            })
+                    })
+                    .collect();
                 let threads = feedback::visible_threads(&index, include_all);
                 let drafts = feedback::load_draft_map(&fb_dir);
-                let items: Vec<Value> = threads
+                let thread_items: Vec<Value> = threads
                     .iter()
                     .map(|t| {
                         let draft = drafts.get(&(t.pr_number, t.thread.id.clone()));
@@ -1356,8 +1376,10 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
                             "index": t.index,
                             "bookmark": t.bookmark,
                             "change_id": t.change_id,
+                            "commit_id": t.commit_id,
                             "pr_number": t.pr_number,
                             "pr_url": t.pr_url,
+                            "head_sha": t.head_sha,
                             "thread": t.thread,
                             "staged_reply": staged_reply,
                             "staged_reply_agent": draft.is_some_and(|d| d.reply_agent && staged_reply.is_some()),
@@ -1366,7 +1388,11 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
                         })
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&items)?);
+                let payload = json!({
+                    "reviews": reviews,
+                    "threads": thread_items,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
             } else {
                 feedback_view::print_plain_summary(&index, &fb_dir, include_all);
             }

@@ -597,16 +597,66 @@ fn finish_on_own_stack_uses_feedback_menu_without_approve_or_reject() -> Result<
 fn agent_feedback_reply_by_thread_id_and_json_draft_state_and_publish_quoting() -> Result<()> {
     let fx = FeedbackFixture::new()?;
 
-    // Fetch threads and inspect JSON output.
+    // Add a non-empty review summary and an empty-body review on PR #101.
+    let mut state = fx.read_state()?;
+    state["reviews"] = json!({
+        "101": [
+            {
+                "id": "PRR_1",
+                "author": {"login": "alice"},
+                "state": "CHANGES_REQUESTED",
+                "body": "Please double-check the edge case.",
+                "submittedAt": "2026-01-01T00:00:00Z",
+                "url": "https://github.com/acme/widgets/pull/101#pullrequestreview-1"
+            },
+            {
+                "id": "PRR_2",
+                "author": {"login": "bob"},
+                "state": "COMMENTED",
+                "body": "   ",
+                "submittedAt": "2026-01-01T00:05:00Z",
+                "url": "https://github.com/acme/widgets/pull/101#pullrequestreview-2"
+            }
+        ]
+    });
+    fx.write_state(&state)?;
+
+    // Fetch feedback and inspect JSON output (top-level review summaries + inline threads).
     run_ok(&mut fx.cmd(&["feedback", "fetch"]))?;
     let list_before = run_ok(&mut fx.cmd(&["feedback", "list", "--cached", "--json"]))?;
     let before_json: Value = serde_json::from_slice(&list_before.stdout)?;
-    let items = before_json.as_array().unwrap();
+    let reviews = before_json["reviews"].as_array().unwrap();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0]["pr_number"], 101);
+    assert_eq!(reviews[0]["review"]["state"], "CHANGES_REQUESTED");
+    assert_eq!(reviews[0]["review"]["body"], "Please double-check the edge case.");
+    assert!(
+        reviews[0]["commit_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        reviews[0]["head_sha"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+
+    let items = before_json["threads"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert!(items[0]["staged_reply"].is_null());
     assert_eq!(items[0]["staged_reply_agent"], false);
     assert!(
         items[0]["change_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        items[0]["commit_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert!(
+        items[0]["head_sha"]
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
@@ -634,7 +684,7 @@ fn agent_feedback_reply_by_thread_id_and_json_draft_state_and_publish_quoting() 
     // `feedback list --cached --json` shows raw unquoted staged reply + `staged_reply_agent: true`.
     let list_after = run_ok(&mut fx.cmd(&["feedback", "list", "--cached", "--json"]))?;
     let after_json: Value = serde_json::from_slice(&list_after.stdout)?;
-    let item102 = after_json
+    let item102 = after_json["threads"]
         .as_array()
         .unwrap()
         .iter()
