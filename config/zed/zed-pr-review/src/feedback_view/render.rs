@@ -21,6 +21,15 @@ use super::state::{
 };
 
 const SNIPPET_CONTEXT: usize = 4;
+const MIN_LIST_ROWS: u16 = 3;
+const MAX_LIST_ROWS: u16 = 5;
+
+pub(super) fn split_body_layout(body_area: Rect, row_count: usize) -> [Rect; 2] {
+    let desired_inner = (row_count as u16).clamp(MIN_LIST_ROWS, MAX_LIST_ROWS);
+    let max_list_height = body_area.height.saturating_sub(6).max(3);
+    let list_height = desired_inner.saturating_add(2).min(max_list_height);
+    Layout::vertical([Constraint::Length(list_height), Constraint::Min(1)]).areas(body_area)
+}
 
 pub(super) fn format_location(path: &str, line: Option<u32>) -> String {
     match line {
@@ -156,12 +165,7 @@ pub(super) fn draw(
         hit_regions.push(hit);
     }
 
-    let [list_area, detail_area] = if body_area.width >= 90 {
-        Layout::horizontal([Constraint::Percentage(44), Constraint::Percentage(56)])
-            .areas(body_area)
-    } else {
-        Layout::vertical([Constraint::Percentage(42), Constraint::Percentage(58)]).areas(body_area)
-    };
+    let [list_area, detail_area] = split_body_layout(body_area, app.rows.len());
 
     draw_list(frame, app, list_area, hit_regions);
     draw_detail(frame, client, app, detail_area, hit_regions);
@@ -613,12 +617,51 @@ fn draw_detail(
         .map(|c| c.lines.clone())
         .unwrap_or_default();
 
+    let total_lines = wrapped_line_count(&body_lines, comments_area.width);
+    let max_scroll = total_lines
+        .saturating_sub(comments_area.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.detail_max_scroll = max_scroll;
+    app.detail_scroll = app.detail_scroll.min(max_scroll);
+
     frame.render_widget(
         Paragraph::new(Text::from(body_lines))
             .wrap(Wrap { trim: false })
             .scroll((app.detail_scroll, 0)),
         comments_area,
     );
+}
+
+fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_width = width.max(1) as usize;
+    lines
+        .iter()
+        .map(|line| {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if text.is_empty() {
+                return 1;
+            }
+            let mut rows = 1usize;
+            let mut col = 0usize;
+            for word in text.split_inclusive(char::is_whitespace) {
+                let w = unicode_width::UnicodeWidthStr::width(word);
+                if col > 0 && col + w > max_width {
+                    rows += 1;
+                    col = 0;
+                }
+                if w > max_width {
+                    rows += (w - 1) / max_width;
+                    col = w % max_width;
+                    if col == 0 {
+                        col = max_width;
+                    }
+                } else {
+                    col += w;
+                }
+            }
+            rows
+        })
+        .sum()
 }
 
 fn draw_action_bar(
@@ -796,7 +839,7 @@ mod tests {
     use crate::model::{PullRequest, ReviewThread, ThreadComment};
 
     use super::super::state::ViewMode;
-    use super::super::{ReviewContext, handle_key};
+    use super::super::{ReviewContext, handle_key, handle_mouse};
 
     fn sample_index() -> FeedbackIndex {
         FeedbackIndex {
@@ -1124,5 +1167,101 @@ mod tests {
         stack_app.show_whole_stack = true;
         let (_, hit) = build_title_bar(&stack_app, area);
         assert!(hit.is_none());
+    }
+
+    #[test]
+    fn list_layout_stays_compact_and_leaves_space_for_detail() {
+        let wide = Rect::new(0, 1, 140, 30);
+
+        // Many rows: capped at 5 inner lines + 2 borders = 7 lines; detail gets 23 lines at full width.
+        let [list_many, detail_many] = split_body_layout(wide, 20);
+        assert_eq!(list_many, Rect::new(0, 1, 140, 7));
+        assert_eq!(detail_many, Rect::new(0, 8, 140, 23));
+
+        // Few rows: minimum 3 inner lines + 2 borders = 5 lines; detail gets 25 lines.
+        let [list_few, detail_few] = split_body_layout(wide, 2);
+        assert_eq!(list_few, Rect::new(0, 1, 140, 5));
+        assert_eq!(detail_few, Rect::new(0, 6, 140, 25));
+
+        // 4 rows: 4 inner lines + 2 borders = 6 lines.
+        let [list_four, detail_four] = split_body_layout(wide, 4);
+        assert_eq!(list_four, Rect::new(0, 1, 140, 6));
+        assert_eq!(detail_four, Rect::new(0, 7, 140, 24));
+    }
+
+    #[test]
+    fn mouse_scroll_scrolls_detail_content_without_changing_selected_thread() {
+        use crossterm::event::MouseEventKind;
+
+        let mut app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            ViewMode::OwnStack,
+            None,
+            false,
+        );
+        app.detail_max_scroll = 8;
+        let initial_row = app.selected_row;
+        let mut pending = None;
+
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        assert_eq!(app.selected_row, initial_row);
+        assert_eq!(app.detail_scroll, 3);
+
+        // Scrolling past max_scroll clamps at detail_max_scroll.
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollDown,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        assert_eq!(app.selected_row, initial_row);
+        assert_eq!(app.detail_scroll, 8);
+
+        // Scrolling up reduces detail_scroll and clamps at 0.
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        assert_eq!(app.detail_scroll, 5);
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        handle_mouse(
+            &mut app,
+            MouseEventKind::ScrollUp,
+            10,
+            10,
+            &[],
+            &mut pending,
+        );
+        assert_eq!(app.detail_scroll, 0);
+        assert_eq!(app.selected_row, initial_row);
     }
 }

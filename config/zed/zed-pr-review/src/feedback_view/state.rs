@@ -232,6 +232,7 @@ pub(super) struct AppState {
     pub(super) selected_row: Option<usize>,
     pub(super) list_scroll: usize,
     pub(super) detail_scroll: u16,
+    pub(super) detail_max_scroll: u16,
     pub(super) focus: FocusTarget,
     pub(super) include_all: bool,
     pub(super) show_whole_stack: bool,
@@ -257,6 +258,7 @@ impl AppState {
             selected_row: None,
             list_scroll: 0,
             detail_scroll: 0,
+            detail_max_scroll: u16::MAX,
             focus: FocusTarget::Snippet,
             include_all,
             show_whole_stack: false,
@@ -446,6 +448,8 @@ impl AppState {
         self.drafts = drafts;
         self.list_scroll = 0;
         self.selected_row = None;
+        self.detail_scroll = 0;
+        self.detail_max_scroll = u16::MAX;
         self.focus = FocusTarget::Snippet;
         self.invalidate_detail_caches();
         self.rebuild_rows(None);
@@ -611,7 +615,19 @@ impl AppState {
         };
         self.selected_row = Some(selectable[next_pos]);
         self.detail_scroll = 0;
+        self.detail_max_scroll = u16::MAX;
         self.clamp_focus();
+    }
+
+    pub(super) fn scroll_detail(&mut self, delta: i16) {
+        if delta >= 0 {
+            self.detail_scroll = self
+                .detail_scroll
+                .saturating_add(delta as u16)
+                .min(self.detail_max_scroll);
+        } else {
+            self.detail_scroll = self.detail_scroll.saturating_sub(delta.unsigned_abs());
+        }
     }
 
     pub(super) fn cycle_focus(&mut self, backward: bool) {

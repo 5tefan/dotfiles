@@ -199,22 +199,15 @@ pub fn run(
                 dirty = true;
             }
             Event::Mouse(mouse) => {
-                if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    handle_click(
-                        &mut app,
-                        mouse.column,
-                        mouse.row,
-                        &hit_regions,
-                        &mut pending,
-                    );
-                    dirty = true;
-                } else if matches!(mouse.kind, MouseEventKind::ScrollDown) {
-                    app.move_selection(1);
-                    dirty = true;
-                } else if matches!(mouse.kind, MouseEventKind::ScrollUp) {
-                    app.move_selection(-1);
-                    dirty = true;
-                }
+                handle_mouse(
+                    &mut app,
+                    mouse.kind,
+                    mouse.column,
+                    mouse.row,
+                    &hit_regions,
+                    &mut pending,
+                );
+                dirty = true;
             }
             _ => {}
         }
@@ -275,13 +268,13 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
         KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
-        KeyCode::PageDown => app.detail_scroll = app.detail_scroll.saturating_add(5),
-        KeyCode::PageUp => app.detail_scroll = app.detail_scroll.saturating_sub(5),
+        KeyCode::PageDown => app.scroll_detail(5),
+        KeyCode::PageUp => app.scroll_detail(-5),
         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.detail_scroll = app.detail_scroll.saturating_add(5);
+            app.scroll_detail(5);
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.detail_scroll = app.detail_scroll.saturating_sub(5);
+            app.scroll_detail(-5);
         }
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.cycle_focus(false),
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.cycle_focus(true),
@@ -345,6 +338,24 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
         _ => {}
     }
     false
+}
+
+fn handle_mouse(
+    app: &mut AppState,
+    kind: MouseEventKind,
+    col: u16,
+    row: u16,
+    regions: &[HitRegion],
+    pending: &mut Option<PendingAction>,
+) {
+    match kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            handle_click(app, col, row, regions, pending);
+        }
+        MouseEventKind::ScrollDown => app.scroll_detail(3),
+        MouseEventKind::ScrollUp => app.scroll_detail(-3),
+        _ => {}
+    }
 }
 
 fn handle_click(
