@@ -1,6 +1,6 @@
 //! Background unresolved-thread badge worker for `stack --watch`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::github::{self, Client, PollBackoff};
+use crate::model::PrLink;
 use crate::push;
 
 const BADGE_POLL_INTERVAL: Duration = Duration::from_secs(90);
@@ -18,9 +19,21 @@ pub enum ThreadBadgeRequest {
     UpdateCommits(Vec<String>),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ThreadBadgeSnapshot {
+    pub counts: HashMap<String, usize>,
+    pub pr_links: HashMap<String, PrLink>,
+}
+
+impl ThreadBadgeSnapshot {
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty() && self.pr_links.is_empty()
+    }
+}
+
 pub struct ThreadBadgeHandle {
     pub requests: mpsc::Sender<ThreadBadgeRequest>,
-    pub replies: mpsc::Receiver<HashMap<String, usize>>,
+    pub replies: mpsc::Receiver<ThreadBadgeSnapshot>,
 }
 
 /// Spawn a background worker that polls unresolved GitHub review thread counts
@@ -39,14 +52,15 @@ pub fn spawn_badge_worker(root: &Path) -> Option<ThreadBadgeHandle> {
 fn run_badge_worker(
     root: &Path,
     jobs: mpsc::Receiver<ThreadBadgeRequest>,
-    results: mpsc::Sender<HashMap<String, usize>>,
+    results: mpsc::Sender<ThreadBadgeSnapshot>,
 ) {
     let mut git_dir: Option<PathBuf> = None;
     let mut client: Option<Client> = None;
     let mut visible_commits: HashSet<String> = HashSet::new();
-    let mut last_polled_bookmarks: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_polled_bookmarks: BTreeSet<String> = BTreeSet::new();
     let mut counts_by_bookmark: HashMap<String, usize> = HashMap::new();
-    let mut last_sent: HashMap<String, usize> = HashMap::new();
+    let mut pr_links_by_bookmark: HashMap<String, PrLink> = HashMap::new();
+    let mut last_sent = ThreadBadgeSnapshot::default();
     let mut last_poll: Option<Instant> = None;
     let mut backoff = PollBackoff::new(BADGE_POLL_INTERVAL);
 
@@ -94,7 +108,8 @@ fn run_badge_worker(
             .collect();
 
         if updated {
-            let mapped = map_counts_to_commits(&visible_bms, &counts_by_bookmark);
+            let mapped =
+                map_snapshot_to_commits(&visible_bms, &counts_by_bookmark, &pr_links_by_bookmark);
             if mapped != last_sent {
                 if results.send(mapped.clone()).is_err() {
                     break;
@@ -103,21 +118,23 @@ fn run_badge_worker(
             }
         }
 
+        let visible_bm_names: BTreeSet<String> = visible_bms.keys().cloned().collect();
         let due = last_poll.is_none_or(|t| t.elapsed() >= backoff.interval());
-        let bms_changed = visible_bms != last_polled_bookmarks;
+        let bms_changed = visible_bm_names != last_polled_bookmarks;
         if !due && !(bms_changed && !backoff.is_backed_off()) {
             continue;
         }
 
         last_poll = Some(Instant::now());
-        last_polled_bookmarks = visible_bms.clone();
+        last_polled_bookmarks = visible_bm_names;
 
         if visible_bms.is_empty() {
             if !last_sent.is_empty() {
-                if results.send(HashMap::new()).is_err() {
+                let empty = ThreadBadgeSnapshot::default();
+                if results.send(empty.clone()).is_err() {
                     break;
                 }
-                last_sent.clear();
+                last_sent = empty;
             }
             continue;
         }
@@ -136,11 +153,16 @@ fn run_badge_worker(
         };
 
         let bookmarks: Vec<String> = visible_bms.keys().cloned().collect();
-        match github::with_background_deadlines(|| fetch_own_pr_unresolved_counts(gh, &bookmarks)) {
-            Ok((next_counts, remaining)) => {
+        match github::with_background_deadlines(|| fetch_bookmark_pr_metadata(gh, &bookmarks)) {
+            Ok((next_counts, next_pr_links, remaining)) => {
                 backoff.record_success(remaining);
                 counts_by_bookmark = next_counts;
-                let mapped = map_counts_to_commits(&visible_bms, &counts_by_bookmark);
+                pr_links_by_bookmark = next_pr_links;
+                let mapped = map_snapshot_to_commits(
+                    &visible_bms,
+                    &counts_by_bookmark,
+                    &pr_links_by_bookmark,
+                );
                 if mapped != last_sent {
                     if results.send(mapped.clone()).is_err() {
                         break;
@@ -155,16 +177,22 @@ fn run_badge_worker(
     }
 }
 
-fn map_counts_to_commits(
+fn map_snapshot_to_commits(
     visible_bms: &BTreeMap<String, String>,
     counts_by_bookmark: &HashMap<String, usize>,
-) -> HashMap<String, usize> {
-    let mut out = HashMap::new();
+    pr_links_by_bookmark: &HashMap<String, PrLink>,
+) -> ThreadBadgeSnapshot {
+    let mut out = ThreadBadgeSnapshot::default();
     for (bm, commit_id) in visible_bms {
         if let Some(&count) = counts_by_bookmark.get(bm)
             && count > 0
         {
-            *out.entry(commit_id.clone()).or_insert(0) += count;
+            *out.counts.entry(commit_id.clone()).or_insert(0) += count;
+        }
+        if let Some(link) = pr_links_by_bookmark.get(bm) {
+            out.pr_links
+                .entry(commit_id.clone())
+                .or_insert_with(|| link.clone());
         }
     }
     out
@@ -183,7 +211,7 @@ fn build_thread_counts_query(
     for (idx, bookmark) in bookmarks.iter().enumerate() {
         var_decls.push_str(&format!(", $b{idx}: String!"));
         fields.push_str(&format!(
-            " b{idx}: pullRequests(headRefName: $b{idx}, states: [OPEN], first: 5) {{ nodes {{ headRepositoryOwner {{ login }} author {{ login }} reviewThreads(first: 100) {{ nodes {{ isResolved }} }} }} }}"
+            " b{idx}: pullRequests(headRefName: $b{idx}, states: [OPEN], first: 5) {{ nodes {{ number url headRepositoryOwner {{ login }} author {{ login }} reviewThreads(first: 100) {{ nodes {{ isResolved }} }} }} }}"
         ));
         vars.insert(format!("b{idx}"), json!(bookmark));
     }
@@ -197,7 +225,7 @@ fn parse_thread_counts_response(
     response: &serde_json::Value,
     owner: &str,
     bookmarks: &[String],
-) -> Result<(HashMap<String, usize>, Option<u64>)> {
+) -> Result<(HashMap<String, usize>, HashMap<String, PrLink>, Option<u64>)> {
     let (rate_limited, remaining) = github::graphql_rate_limit_status(response);
     if rate_limited {
         bail!("GitHub GraphQL API rate limit exceeded");
@@ -217,6 +245,7 @@ fn parse_thread_counts_response(
     };
 
     let mut counts = HashMap::new();
+    let mut pr_links = HashMap::new();
     for (idx, bookmark) in bookmarks.iter().enumerate() {
         let alias = format!("b{idx}");
         let Some(nodes) = repo
@@ -226,19 +255,21 @@ fn parse_thread_counts_response(
         else {
             continue;
         };
-        let own_pr = nodes.iter().find(|pr| {
-            let same_repo = pr
-                .get("headRepositoryOwner")
+        let is_same_repo = |pr: &&serde_json::Value| {
+            pr.get("headRepositoryOwner")
                 .and_then(|o| o.get("login"))
                 .and_then(|l| l.as_str())
-                .is_some_and(|login| login.eq_ignore_ascii_case(owner));
-            let own_author = pr
-                .get("author")
+                .is_some_and(|login| login.eq_ignore_ascii_case(owner))
+        };
+        let is_own_author = |pr: &&serde_json::Value| {
+            pr.get("author")
                 .and_then(|a| a.get("login"))
                 .and_then(|l| l.as_str())
-                .is_some_and(|login| login.eq_ignore_ascii_case(viewer));
-            same_repo && own_author
-        });
+                .is_some_and(|login| login.eq_ignore_ascii_case(viewer))
+        };
+        let own_pr = nodes
+            .iter()
+            .find(|pr| is_same_repo(pr) && is_own_author(pr));
         if let Some(pr) = own_pr
             && let Some(threads) = pr
                 .get("reviewThreads")
@@ -253,32 +284,50 @@ fn parse_thread_counts_response(
                 counts.insert(bookmark.clone(), unresolved);
             }
         }
+        let extract_link = |pr: &serde_json::Value| -> Option<PrLink> {
+            let number = pr.get("number").and_then(|n| n.as_u64())?;
+            let url = pr
+                .get("url")
+                .and_then(|u| u.as_str())
+                .filter(|u| crate::log_data::is_valid_pr_url(u))?
+                .to_owned();
+            Some(PrLink { number, url })
+        };
+        if let Some(link) = own_pr
+            .and_then(extract_link)
+            .or_else(|| nodes.iter().filter(is_same_repo).find_map(extract_link))
+        {
+            pr_links.insert(bookmark.clone(), link);
+        }
     }
-    Ok((counts, remaining))
+    Ok((counts, pr_links, remaining))
 }
 
-fn fetch_own_pr_unresolved_counts(
+fn fetch_bookmark_pr_metadata(
     client: &Client,
     bookmarks: &[String],
-) -> Result<(HashMap<String, usize>, Option<u64>)> {
+) -> Result<(HashMap<String, usize>, HashMap<String, PrLink>, Option<u64>)> {
     let (owner, name) = client
         .repo
         .split_once('/')
         .context("Repository must be OWNER/REPO")?;
     let mut all_counts = HashMap::new();
+    let mut all_pr_links = HashMap::new();
     let mut min_remaining: Option<u64> = None;
 
     for chunk in bookmarks.chunks(MAX_BOOKMARKS_PER_QUERY) {
         let (query, vars) = build_thread_counts_query(owner, name, chunk);
         let response = client.graphql(&query, &vars)?;
-        let (chunk_counts, remaining) = parse_thread_counts_response(&response, owner, chunk)?;
+        let (chunk_counts, chunk_pr_links, remaining) =
+            parse_thread_counts_response(&response, owner, chunk)?;
         all_counts.extend(chunk_counts);
+        all_pr_links.extend(chunk_pr_links);
         if let Some(rem) = remaining {
             min_remaining = Some(min_remaining.map_or(rem, |prev| prev.min(rem)));
         }
     }
 
-    Ok((all_counts, min_remaining))
+    Ok((all_counts, all_pr_links, min_remaining))
 }
 
 #[cfg(test)]
@@ -310,11 +359,15 @@ mod tests {
                     "b0": {
                         "nodes": [
                             {
+                                "number": 99,
+                                "url": "https://github.com/org/repo/pull/99",
                                 "headRepositoryOwner": { "login": "fork-user" },
                                 "author": { "login": "stefan" },
                                 "reviewThreads": { "nodes": [{ "isResolved": false }] }
                             },
                             {
+                                "number": 101,
+                                "url": "https://github.com/org/repo/pull/101",
                                 "headRepositoryOwner": { "login": "org" },
                                 "author": { "login": "Stefan" },
                                 "reviewThreads": {
@@ -330,6 +383,8 @@ mod tests {
                     "b1": {
                         "nodes": [
                             {
+                                "number": 202,
+                                "url": "https://github.com/org/repo/pull/202",
                                 "headRepositoryOwner": { "login": "org" },
                                 "author": { "login": "someone-else" },
                                 "reviewThreads": { "nodes": [{ "isResolved": false }] }
@@ -340,12 +395,27 @@ mod tests {
                 }
             }
         });
-        let (counts, remaining) =
+        let (counts, pr_links, remaining) =
             parse_thread_counts_response(&response, "org", &bookmarks).unwrap();
         assert_eq!(remaining, Some(4800));
         assert_eq!(counts.get("feat-a"), Some(&2));
         assert_eq!(counts.get("feat-b"), None);
         assert_eq!(counts.get("feat-c"), None);
+        assert_eq!(
+            pr_links.get("feat-a"),
+            Some(&PrLink {
+                number: 101,
+                url: "https://github.com/org/repo/pull/101".into(),
+            })
+        );
+        assert_eq!(
+            pr_links.get("feat-b"),
+            Some(&PrLink {
+                number: 202,
+                url: "https://github.com/org/repo/pull/202".into(),
+            })
+        );
+        assert_eq!(pr_links.get("feat-c"), None);
 
         let limited = json!({
             "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }]

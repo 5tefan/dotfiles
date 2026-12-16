@@ -629,7 +629,10 @@ fn agent_feedback_reply_by_thread_id_and_json_draft_state_and_publish_quoting() 
     assert_eq!(reviews.len(), 1);
     assert_eq!(reviews[0]["pr_number"], 101);
     assert_eq!(reviews[0]["review"]["state"], "CHANGES_REQUESTED");
-    assert_eq!(reviews[0]["review"]["body"], "Please double-check the edge case.");
+    assert_eq!(
+        reviews[0]["review"]["body"],
+        "Please double-check the edge case."
+    );
     assert!(
         reviews[0]["commit_id"]
             .as_str()
@@ -655,11 +658,7 @@ fn agent_feedback_reply_by_thread_id_and_json_draft_state_and_publish_quoting() 
             .as_str()
             .is_some_and(|s| !s.is_empty())
     );
-    assert!(
-        items[0]["head_sha"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    );
+    assert!(items[0]["head_sha"].as_str().is_some_and(|s| !s.is_empty()));
 
     // Stage an agent reply targeting PR #102 by `--thread` ID and `--body-file`.
     let body_file = fx._temp.path().join("agent_reply.md");
@@ -811,6 +810,69 @@ fn feedback_export_outputs_markdown_with_github_summaries_threads_and_local_draf
     assert!(md_all.contains("Already done"));
     assert!(md_all.contains("Please address the naming and add a doc comment."));
     assert!(md_all.contains("Consider returning a Result here."));
+
+    Ok(())
+}
+
+#[test]
+fn publish_single_staged_comment_by_index() -> Result<()> {
+    let fx = FeedbackFixture::new()?;
+
+    // Fetch and stage replies on both unresolved threads (1 -> PR #101, 2 -> PR #102).
+    run_ok(&mut fx.cmd(&["feedback", "fetch"]))?;
+    run_ok(&mut fx.cmd(&["feedback", "reply", "1", "--body", "Reply for thread 1"]))?;
+    run_ok(&mut fx.cmd(&["feedback", "reply", "2", "--body", "Reply for thread 2"]))?;
+    run_ok(&mut fx.cmd(&["feedback", "resolve", "2"]))?;
+
+    // Publish only thread 2 by its 1-based index.
+    let pub2 = run_ok(&mut fx.cmd(&["feedback", "publish", "2", "--yes"]))?;
+    let pub2_stdout = String::from_utf8(pub2.stdout)?;
+    assert!(pub2_stdout.contains("PR #102"));
+    assert!(!pub2_stdout.contains("PR #101"));
+    assert!(pub2_stdout.contains("Done: 1 reply posted, 1 thread resolved."));
+
+    // Verify GitHub state: thread 2 was replied & resolved, thread 1 was untouched.
+    let state = fx.read_state()?;
+    let a_comments = state["threads"]["101"][0]["comments"].as_array().unwrap();
+    assert_eq!(a_comments.len(), 1);
+    let b_comments = state["threads"]["102"][0]["comments"].as_array().unwrap();
+    assert_eq!(b_comments.len(), 2);
+    assert_eq!(b_comments[1]["body"], "Reply for thread 2");
+    assert_eq!(state["threads"]["102"][0]["isResolved"], true);
+
+    // Verify local draft for thread 1 is still staged, while thread 2 is cleared.
+    let list_out = run_ok(&mut fx.cmd(&["feedback", "list", "--cached", "--json"]))?;
+    let list_json: Value = serde_json::from_slice(&list_out.stdout)?;
+    let threads = list_json["threads"].as_array().unwrap();
+    assert_eq!(threads[0]["staged_reply"], "Reply for thread 1");
+    assert!(threads[1]["staged_reply"].is_null());
+    assert_eq!(threads[1]["staged_resolve"], false);
+
+    // Publishing thread 2 again fails clearly because it has no staged work left.
+    let empty_target = fx.cmd(&["feedback", "publish", "2", "--yes"]).output()?;
+    assert!(!empty_target.status.success());
+    let empty_stderr = String::from_utf8(empty_target.stderr)?;
+    assert!(empty_stderr.contains("No staged feedback reply or resolution for [2] PR #102"));
+
+    // Out-of-range index fails with invalid thread index error.
+    let oob = fx.cmd(&["feedback", "publish", "99", "--yes"]).output()?;
+    assert!(!oob.status.success());
+    let oob_stderr = String::from_utf8(oob.stderr)?;
+    assert!(oob_stderr.contains("Invalid thread index 99"));
+
+    // An unpushed local edit on feat-b (PR #102) does not block publishing thread 1 (PR #101).
+    fs::write(fx.root.join("b.rs"), "pub fn b() -> i32 {\n    99\n}\n")?;
+    let pub1 = run_ok(&mut fx.cmd(&["feedback", "publish", "1", "--yes"]))?;
+    let pub1_stdout = String::from_utf8(pub1.stdout)?;
+    assert!(pub1_stdout.contains("PR #101"));
+    assert!(pub1_stdout.contains("Done: 1 reply posted, 0 threads resolved."));
+
+    let final_state = fx.read_state()?;
+    let a_comments = final_state["threads"]["101"][0]["comments"]
+        .as_array()
+        .unwrap();
+    assert_eq!(a_comments.len(), 2);
+    assert_eq!(a_comments[1]["body"], "Reply for thread 1");
 
     Ok(())
 }

@@ -172,9 +172,9 @@ pub(super) fn draw(
 
     frame.render_widget(Paragraph::new(plain_status(&app.status)), status_area);
     let help = if !app.is_review_mode() && app.current_change_id.is_some() {
-        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open(/checkout) · r: reply · x: resolve · a: all · s: stack/PR · f: refresh · q: quit"
+        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open · r: reply · x: resolve · p: post · a: all · s: stack/PR · f: refresh · q: quit"
     } else {
-        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open(/checkout) · r: reply/edit · x: resolve · a: all · f: refresh · q: quit"
+        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open · r: reply/edit · x: resolve · p: post · a: all · f: refresh · q: quit"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
@@ -706,6 +706,18 @@ fn draw_action_bar(
                 Color::Yellow,
             ));
             if has_staged {
+                let confirming =
+                    app.confirm_post.as_ref() == Some(&(item.pr_number, item.thread.id.clone()));
+                buttons.push((
+                    if confirming {
+                        "[Confirm Post]"
+                    } else {
+                        "[Post]"
+                    },
+                    FocusTarget::Post,
+                    PendingAction::PostThread,
+                    Color::Magenta,
+                ));
                 buttons.push((
                     "[Clear]",
                     FocusTarget::RemoveOrClear,
@@ -1263,5 +1275,76 @@ mod tests {
         );
         assert_eq!(app.detail_scroll, 0);
         assert_eq!(app.selected_row, initial_row);
+    }
+
+    #[test]
+    fn post_thread_requires_confirmation_and_supports_cancel() {
+        let mut app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            ViewMode::OwnStack,
+            None,
+            false,
+        );
+        // Without a staged draft, pressing `p` does not arm confirmation or trigger post.
+        let mut pending = None;
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut pending
+        ));
+        assert!(app.confirm_post.is_none());
+        assert!(pending.is_none());
+
+        // Stage a reply on PRRT_1.
+        app.insert_draft(FeedbackDraft {
+            version: 1,
+            host: "github.com".into(),
+            repo: "org/repo".into(),
+            pr_number: 10,
+            bookmark: "feat-a".into(),
+            thread_id: "PRRT_1".into(),
+            path: "src/lib.rs".into(),
+            line: Some(10),
+            baseline_comment_ids: vec!["C1".into()],
+            reply_body: Some("Fixed!".into()),
+            reply_agent: false,
+            resolve: false,
+            attempt: None,
+            retry_history: Vec::new(),
+            submitted: None,
+        });
+
+        // Pressing `p` arms confirmation; pressing `n` cancels without quitting.
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut pending
+        ));
+        assert_eq!(app.confirm_post, Some((10, "PRRT_1".into())));
+        assert!(pending.is_none());
+
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &mut pending
+        ));
+        assert!(app.confirm_post.is_none());
+        assert!(pending.is_none());
+
+        // Pressing `p` then `y` triggers PendingAction::PostThread.
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut pending
+        ));
+        assert_eq!(app.confirm_post, Some((10, "PRRT_1".into())));
+        assert!(!handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            &mut pending
+        ));
+        assert!(app.confirm_post.is_none());
+        assert_eq!(pending, Some(PendingAction::PostThread));
     }
 }

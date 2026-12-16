@@ -60,6 +60,7 @@ pub enum FocusTarget {
     Snippet,
     PrimaryEdit, // Reply (for thread) or Edit (for review comment)
     Resolve,     // Resolve/Unresolve (for thread)
+    Post,        // Post staged reply/resolve for this thread to GitHub
     RemoveOrClear,
 }
 
@@ -71,6 +72,7 @@ pub(super) enum PendingAction {
     },
     EditOrReply,
     ToggleResolve,
+    PostThread,
     ClearOrRemove,
     Refresh,
 }
@@ -237,6 +239,7 @@ pub(super) struct AppState {
     pub(super) include_all: bool,
     pub(super) show_whole_stack: bool,
     pub(super) current_change_id: Option<String>,
+    pub(super) confirm_post: Option<(u64, String)>,
     pub(super) status: String,
     pub(super) index: FeedbackIndex,
     pub(super) drafts: DraftMap,
@@ -263,6 +266,7 @@ impl AppState {
             include_all,
             show_whole_stack: false,
             current_change_id,
+            confirm_post: None,
             status:
                 "j/k: navigate · Tab/h/l: focus · Space: trigger · click snippet/buttons · q: quit"
                     .into(),
@@ -448,6 +452,7 @@ impl AppState {
         self.drafts = drafts;
         self.list_scroll = 0;
         self.selected_row = None;
+        self.confirm_post = None;
         self.detail_scroll = 0;
         self.detail_max_scroll = u16::MAX;
         self.focus = FocusTarget::Snippet;
@@ -578,6 +583,7 @@ impl AppState {
                     .draft_for(item.pr_number, &item.thread.id)
                     .is_some_and(FeedbackDraft::has_staged_work)
                 {
+                    targets.push(FocusTarget::Post);
                     targets.push(FocusTarget::RemoveOrClear);
                 }
                 targets
@@ -614,9 +620,45 @@ impl AppState {
             current_pos.saturating_sub(delta.unsigned_abs())
         };
         self.selected_row = Some(selectable[next_pos]);
+        self.confirm_post = None;
         self.detail_scroll = 0;
         self.detail_max_scroll = u16::MAX;
         self.clamp_focus();
+    }
+
+    pub(super) fn request_post_selected(&mut self) -> Option<PendingAction> {
+        let Some(SelectedItem::Thread(item)) = self.selected().cloned() else {
+            self.confirm_post = None;
+            self.status = "Post applies to GitHub review threads.".into();
+            return None;
+        };
+        let Some(draft) = self.draft_for(item.pr_number, &item.thread.id) else {
+            self.confirm_post = None;
+            self.status = "No staged reply or resolve on this thread.".into();
+            return None;
+        };
+        if !draft.has_staged_work() {
+            self.confirm_post = None;
+            self.status = "No staged reply or resolve on this thread.".into();
+            return None;
+        }
+        let target = (item.pr_number, item.thread.id.clone());
+        if self.confirm_post.as_ref() == Some(&target) {
+            self.confirm_post = None;
+            return Some(PendingAction::PostThread);
+        }
+        let what = match (draft.has_reply(), draft.resolve) {
+            (true, true) => "staged reply + resolve",
+            (true, false) => "staged reply",
+            (false, true) => "staged resolve",
+            (false, false) => unreachable!(),
+        };
+        self.status = format!(
+            "Post {what} to PR #{} on GitHub? Press y (or click [Confirm Post]) to confirm, any other key to cancel.",
+            item.pr_number
+        );
+        self.confirm_post = Some(target);
+        None
     }
 
     pub(super) fn scroll_detail(&mut self, delta: i16) {
@@ -653,6 +695,7 @@ impl AppState {
             }),
             FocusTarget::PrimaryEdit => Some(PendingAction::EditOrReply),
             FocusTarget::Resolve => Some(PendingAction::ToggleResolve),
+            FocusTarget::Post => Some(PendingAction::PostThread),
             FocusTarget::RemoveOrClear => Some(PendingAction::ClearOrRemove),
         }
     }

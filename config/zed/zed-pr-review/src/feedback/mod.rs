@@ -7,7 +7,9 @@ pub use export::{
     fetch_review_stack_feedback, load_local_review_drafts, offline_review_stack_index,
     render_export_markdown,
 };
-pub use thread_badges::{ThreadBadgeHandle, ThreadBadgeRequest, spawn_badge_worker};
+pub use thread_badges::{
+    ThreadBadgeHandle, ThreadBadgeRequest, ThreadBadgeSnapshot, spawn_badge_worker,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -167,6 +169,14 @@ pub struct PublishReport {
     pub resolved_threads: usize,
     pub skipped_stale: Vec<(u64, String, String)>,
     pub skipped_already_resolved: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SinglePublishResult {
+    pub posted_reply: bool,
+    pub resolved_thread: bool,
+    pub already_resolved: bool,
+    pub updated_thread: ReviewThread,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -905,26 +915,193 @@ pub fn check_unpushed_bookmarks(
     Ok(unpushed)
 }
 
-/// Batch-publish all staged feedback drafts for this host/repo safely.
+/// Publish a single thread's staged reply and/or resolution safely to GitHub.
+/// Enforces the same unpushed-bookmark guard, stale-thread check, agent blockquote
+/// formatting, and attempt/receipt checkpointing as `publish_staged`.
+pub fn publish_thread_draft(
+    client: &Client,
+    feedback_dir: &Path,
+    pr_number: u64,
+    thread_id: &str,
+    revset: Option<&str>,
+) -> Result<SinglePublishResult> {
+    let store = open_thread_store(
+        feedback_dir,
+        &client.host,
+        &client.repo,
+        pr_number,
+        thread_id,
+    )?;
+    let mut draft = load_draft(&store)?.context("No staged reply or resolve on this thread")?;
+    draft.editable()?;
+    ensure!(
+        draft.has_staged_work(),
+        "No staged reply or resolve on this thread"
+    );
+
+    let unpushed = check_unpushed_bookmarks(client, std::slice::from_ref(&draft), revset)?;
+    if let Some(item) = unpushed.first() {
+        bail!(
+            "Local bookmark {} (PR #{}) differs from GitHub ({} != {}); push first (Ctrl-Shift-P)",
+            item.bookmark,
+            item.pr_number,
+            short_sha(&item.local_commit_id),
+            short_sha(&item.remote_head_sha)
+        );
+    }
+
+    let mut live =
+        client.fetch_review_thread(&draft.thread_id, draft.pr_number, &draft.bookmark, "")?;
+    if has_new_comments(&draft.baseline_comment_ids, &live) {
+        bail!(
+            "New comment(s) arrived on PR #{} ({}) since drafting; press f to refresh before posting",
+            draft.pr_number,
+            draft.path
+        );
+    }
+
+    let reply_body = draft
+        .reply_body
+        .as_deref()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| {
+            if draft.reply_agent {
+                crate::message::format_agent_body(b)
+            } else {
+                Ok(b.to_owned())
+            }
+        })
+        .transpose()?;
+    let want_resolve = draft.resolve && !live.is_resolved;
+    let already_resolved = draft.resolve && live.is_resolved;
+
+    let mut attempt = FeedbackAttempt {
+        reply_body: reply_body.clone(),
+        resolve: want_resolve,
+        previous_comment_ids: live.comment_ids(),
+        reply_posted: None,
+        resolved_confirmed: false,
+    };
+    draft.attempt = Some(attempt.clone());
+    save_draft(&store, &draft)?;
+
+    let mut reply_receipt = None;
+    let mut posted_reply = false;
+    if let Some(body) = &reply_body {
+        let posted = client
+            .reply_to_review_thread(&draft.thread_id, body)
+            .with_context(|| {
+                format!(
+                    "Failed while posting reply to PR #{} ({}). Attempt preserved; run `zed-pr-review feedback recover`",
+                    draft.pr_number, draft.path
+                )
+            })?;
+        let receipt = ReplyReceipt {
+            comment_id: posted.id.clone(),
+            url: posted.url.clone(),
+        };
+        attempt.reply_posted = Some(receipt.clone());
+        draft.attempt = Some(attempt.clone());
+        save_draft(&store, &draft).context(
+            "Reply was posted to GitHub, but checkpointing attempt failed. Run `zed-pr-review feedback recover`",
+        )?;
+        live.comments.push(posted);
+        reply_receipt = Some(receipt);
+        posted_reply = true;
+    }
+
+    let mut resolved_thread = false;
+    if want_resolve {
+        let ok = client
+            .resolve_review_thread(&draft.thread_id)
+            .with_context(|| {
+                format!(
+                    "Failed while resolving thread on PR #{} ({}). Attempt preserved; run `zed-pr-review feedback recover`",
+                    draft.pr_number, draft.path
+                )
+            })?;
+        ensure!(
+            ok,
+            "GitHub returned isResolved=false for PR #{} ({}); run `zed-pr-review feedback recover`",
+            draft.pr_number,
+            draft.path
+        );
+        attempt.resolved_confirmed = true;
+        resolved_thread = true;
+        live.is_resolved = true;
+    }
+
+    draft.baseline_comment_ids = live.comment_ids();
+    draft.submitted = Some(FeedbackReceipt {
+        reply: reply_receipt,
+        resolved: resolved_thread,
+    });
+    draft.attempt = None;
+    draft.reply_body = None;
+    draft.reply_agent = false;
+    draft.resolve = false;
+    save_draft(&store, &draft).context(
+        "GitHub accepted the feedback mutation, but saving receipt failed. Run `zed-pr-review feedback recover`",
+    )?;
+
+    Ok(SinglePublishResult {
+        posted_reply,
+        resolved_thread,
+        already_resolved,
+        updated_thread: live,
+    })
+}
+
+/// Batch-publish staged feedback drafts for this host/repo safely (all staged threads,
+/// or a single targeted thread when `target` is `Some`).
 pub fn publish_staged(
     client: &Client,
     feedback_dir: &Path,
+    target: Option<&IndexedThread>,
     revset: Option<&str>,
     allow_unpushed: bool,
     yes: bool,
     mut confirm_fn: impl FnMut(&str) -> Result<bool>,
 ) -> Result<PublishReport> {
-    let all_drafts = list_all_drafts(feedback_dir)?;
     let mut targets: Vec<(PathBuf, FeedbackDraft)> = Vec::new();
-    for (dir, draft) in all_drafts {
-        if !draft.host.eq_ignore_ascii_case(&client.host)
-            || !draft.repo.eq_ignore_ascii_case(&client.repo)
-        {
-            continue;
-        }
+    if let Some(item) = target {
+        let dir = feedback_dir.join(thread_draft_key(
+            &client.host,
+            &client.repo,
+            item.pr_number,
+            &item.thread.id,
+        ));
+        let store = Store::at(&dir)?;
+        let Some(draft) = load_draft(&store)? else {
+            bail!(
+                "No staged feedback reply or resolution for [{}] PR #{} ({}).",
+                item.index,
+                item.pr_number,
+                item.thread.path
+            );
+        };
         draft.editable()?;
-        if draft.has_staged_work() {
-            targets.push((dir, draft));
+        ensure!(
+            draft.has_staged_work(),
+            "No staged feedback reply or resolution for [{}] PR #{} ({}).",
+            item.index,
+            item.pr_number,
+            item.thread.path
+        );
+        targets.push((dir, draft));
+    } else {
+        let all_drafts = list_all_drafts(feedback_dir)?;
+        for (dir, draft) in all_drafts {
+            if !draft.host.eq_ignore_ascii_case(&client.host)
+                || !draft.repo.eq_ignore_ascii_case(&client.repo)
+            {
+                continue;
+            }
+            draft.editable()?;
+            if draft.has_staged_work() {
+                targets.push((dir, draft));
+            }
         }
     }
 

@@ -47,6 +47,7 @@ enum HitTarget {
 #[derive(Default)]
 struct View {
     snapshot: Option<Snapshot>,
+    bookmark_pr_links: HashMap<String, PrLink>,
     ci_pr_links: HashMap<String, PrLink>,
     pr_link_spans: Vec<PrLinkSpan>,
     max_base_width: usize,
@@ -134,6 +135,12 @@ impl View {
         }
     }
 
+    fn set_bookmark_pr_links(&mut self, links: HashMap<String, PrLink>) {
+        self.bookmark_pr_links = links;
+        self.rebuild_pr_link_spans();
+        self.clamp();
+    }
+
     fn set_ci_pr_links(&mut self, links: HashMap<String, PrLink>) {
         self.ci_pr_links = links;
         self.rebuild_pr_link_spans();
@@ -146,7 +153,11 @@ impl View {
             .and_then(|snapshot| snapshot.pr_links.get(&revision.change_id))
             .or_else(|| {
                 (!revision.immutable)
-                    .then(|| self.ci_pr_links.get(&revision.commit_id))
+                    .then(|| {
+                        self.bookmark_pr_links
+                            .get(&revision.commit_id)
+                            .or_else(|| self.ci_pr_links.get(&revision.commit_id))
+                    })
                     .flatten()
             })
     }
@@ -663,9 +674,13 @@ pub fn run(root: &Path) -> Result<()> {
             let mut disconnected = false;
             loop {
                 match tb.replies.try_recv() {
-                    Ok(badges) => {
-                        if badges != thread_badges {
-                            thread_badges = badges;
+                    Ok(badge_snapshot) => {
+                        if badge_snapshot.counts != thread_badges {
+                            thread_badges = badge_snapshot.counts;
+                            dirty = true;
+                        }
+                        if badge_snapshot.pr_links != view.bookmark_pr_links {
+                            view.set_bookmark_pr_links(badge_snapshot.pr_links);
                             dirty = true;
                         }
                     }
@@ -1198,15 +1213,42 @@ mod tests {
             ),
         ]));
 
-        assert_eq!(v.hit(0, 11), Some(HitTarget::PrLink(review_link)));
+        assert_eq!(v.hit(0, 11), Some(HitTarget::PrLink(review_link.clone())));
         assert_eq!(v.hit(2, 11), Some(HitTarget::PrLink(own_link.clone())));
+        assert!(v.hit(4, 11).is_none());
+
+        // Bookmark PR links take precedence over CI PR links on mutable revisions,
+        // while still yielding to review-stack links and ignoring immutable revisions.
+        let bookmark_link = PrLink {
+            number: 88,
+            url: "https://github.com/org/repo/pull/88".into(),
+        };
+        v.set_bookmark_pr_links(HashMap::from([
+            (
+                "commit-0".into(),
+                PrLink {
+                    number: 555,
+                    url: "https://github.com/org/repo/pull/555".into(),
+                },
+            ),
+            ("commit-1".into(), bookmark_link.clone()),
+            (
+                "commit-2".into(),
+                PrLink {
+                    number: 2,
+                    url: "https://github.com/org/repo/pull/2".into(),
+                },
+            ),
+        ]));
+        assert_eq!(v.hit(0, 11), Some(HitTarget::PrLink(review_link)));
+        assert_eq!(v.hit(2, 11), Some(HitTarget::PrLink(bookmark_link.clone())));
         assert!(v.hit(4, 11).is_none());
 
         // Narrow viewport still allows horizontal scrolling all the way to the PR link.
         v.resize(12, 6);
         v.scroll(0, 20);
         assert_eq!(v.left, 2);
-        assert_eq!(v.hit(2, 9), Some(HitTarget::PrLink(own_link)));
+        assert_eq!(v.hit(2, 9), Some(HitTarget::PrLink(bookmark_link)));
     }
 
     #[test]

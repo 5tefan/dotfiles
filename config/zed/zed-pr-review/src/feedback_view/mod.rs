@@ -263,6 +263,22 @@ pub fn run(
 }
 
 fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAction>) -> bool {
+    if app.confirm_post.is_some() {
+        if key.kind == KeyEventKind::Press {
+            match key.code {
+                KeyCode::Char('y' | 'Y') => {
+                    app.confirm_post = None;
+                    *pending = Some(PendingAction::PostThread);
+                }
+                _ => {
+                    app.confirm_post = None;
+                    app.status = "Cancelled posting to GitHub.".into();
+                }
+            }
+        }
+        return false;
+    }
+
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
         KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
@@ -279,7 +295,11 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
         KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => app.cycle_focus(false),
         KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => app.cycle_focus(true),
         KeyCode::Char(' ') | KeyCode::Enter if key.kind == KeyEventKind::Press => {
-            *pending = app.focus_action();
+            if app.focus == FocusTarget::Post {
+                *pending = app.request_post_selected();
+            } else {
+                *pending = app.focus_action();
+            }
         }
         KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
             *pending = Some(PendingAction::OpenCode {
@@ -298,6 +318,9 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
         }
         KeyCode::Char('x') if key.kind == KeyEventKind::Press => {
             *pending = Some(PendingAction::ToggleResolve);
+        }
+        KeyCode::Char('p') if key.kind == KeyEventKind::Press => {
+            *pending = app.request_post_selected();
         }
         KeyCode::Char('c') | KeyCode::Char('d') if key.kind == KeyEventKind::Press => {
             *pending = Some(PendingAction::ClearOrRemove);
@@ -376,6 +399,7 @@ fn handle_click(
                 HitAction::SelectRow(idx) => {
                     if app.selected_row != Some(*idx) {
                         app.detail_scroll = 0;
+                        app.confirm_post = None;
                     }
                     app.selected_row = Some(*idx);
                     app.clamp_focus();
@@ -383,6 +407,7 @@ fn handle_click(
                 HitAction::ToggleRowResolve(idx) => {
                     if app.selected_row != Some(*idx) {
                         app.detail_scroll = 0;
+                        app.confirm_post = None;
                     }
                     app.selected_row = Some(*idx);
                     app.clamp_focus();
@@ -401,7 +426,11 @@ fn handle_click(
                         Err(error) => format!("Cannot open PR #{}: {error:#}", link.number),
                     };
                 }
+                HitAction::Trigger(PendingAction::PostThread) => {
+                    *pending = app.request_post_selected();
+                }
                 HitAction::Trigger(action) => {
+                    app.confirm_post = None;
                     *pending = Some(*action);
                 }
             }
@@ -594,6 +623,47 @@ fn execute_action(
                 })
             }
             _ => Ok("Resolve applies to GitHub review threads.".into()),
+        },
+        PendingAction::PostThread => match app.selected().cloned() {
+            Some(SelectedItem::Thread(item)) => {
+                let result = feedback::publish_thread_draft(
+                    client,
+                    feedback_dir,
+                    item.pr_number,
+                    &item.thread.id,
+                    revset,
+                )?;
+                app.remove_draft(item.pr_number, &item.thread.id);
+                if let Some(group) = app
+                    .index
+                    .groups
+                    .iter_mut()
+                    .find(|g| g.pr_number == item.pr_number)
+                    && let Some(slot) = group
+                        .threads
+                        .iter_mut()
+                        .find(|t| t.id == item.thread.id)
+                {
+                    *slot = result.updated_thread;
+                }
+                let _ = feedback::save_index(feedback_dir, &app.index);
+                app.invalidate_detail_caches();
+                app.rebuild_rows(Some(&item.thread.id));
+                Ok(match (result.posted_reply, result.resolved_thread) {
+                    (true, true) => {
+                        format!("Posted reply and resolved thread on PR #{}.", item.pr_number)
+                    }
+                    (true, false) => format!("Posted reply to PR #{} on GitHub.", item.pr_number),
+                    (false, true) => {
+                        format!("Resolved thread on PR #{} on GitHub.", item.pr_number)
+                    }
+                    (false, false) if result.already_resolved => {
+                        format!("Thread on PR #{} was already resolved on GitHub.", item.pr_number)
+                    }
+                    (false, false) => "Nothing to post.".into(),
+                })
+            }
+            _ => Ok("Post applies to GitHub review threads.".into()),
         },
         PendingAction::ClearOrRemove => match app.selected().cloned() {
             Some(SelectedItem::Thread(item)) => {

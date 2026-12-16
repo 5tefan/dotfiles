@@ -279,10 +279,15 @@ enum FeedbackAction {
         #[arg(long)]
         all: bool,
     },
-    /// Batch-publish staged replies and resolutions to GitHub
+    /// Batch-publish staged replies and resolutions to GitHub (all staged threads, or one by 1-based index)
     Publish {
+        /// Optional 1-based thread index (from `feedback list`, or scoped to --pr when given)
+        index: Option<usize>,
         #[arg(short, long)]
         revset: Option<String>,
+        /// Include resolved threads when resolving `<INDEX>`
+        #[arg(long)]
+        all: bool,
         /// Allow publishing even when local bookmarks differ from remote PR heads
         #[arg(long)]
         allow_unpushed: bool,
@@ -1195,7 +1200,7 @@ fn finish_stack_feedback(root: &Path, state: &Path) -> Result<()> {
     };
     match choice {
         FeedbackFinishAction::Publish => {
-            feedback::publish_staged(&client, &fb_dir, None, false, false, confirm)?;
+            feedback::publish_staged(&client, &fb_dir, None, None, false, false, confirm)?;
         }
         FeedbackFinishAction::Discard => {
             if confirm(
@@ -1613,15 +1618,32 @@ fn run_feedback(cli: &Cli, directory: &Path) -> Result<()> {
             Ok(())
         }
         Some(FeedbackAction::Publish {
+            index: idx,
             revset,
+            all,
             allow_unpushed,
             yes,
         }) => {
             let client = Client::for_workspace(&root, cli.repo.as_deref())?;
             let effective_revset = revset.as_deref().or(top_revset.as_deref());
+            let target = if let Some(one_based) = idx {
+                let index = feedback::load_index(&fb_dir)?
+                    .context("No feedback index found; run `zed-pr-review feedback fetch` first")?;
+                let include_all = *all || *top_all;
+                let pr_filter = cli.pr.as_deref().map(parse_pr_number).transpose()?;
+                let item = if let Some(pr_num) = pr_filter {
+                    feedback::thread_by_pr_and_index(&index, pr_num, *one_based, include_all)?
+                } else {
+                    feedback::thread_by_index(&index, *one_based, include_all)?
+                };
+                Some(item)
+            } else {
+                None
+            };
             feedback::publish_staged(
                 &client,
                 &fb_dir,
+                target.as_ref(),
                 effective_revset,
                 *allow_unpushed,
                 *yes,
