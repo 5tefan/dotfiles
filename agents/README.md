@@ -3,10 +3,11 @@
 Each folder in `skills/` contains one skill, including its `SKILL.md` and any
 supporting scripts, references, or assets. This repository holds the shared copy.
 
-Dotbot creates an individual symlink for each skill in both locations:
+Dotbot creates an individual symlink for each skill in these locations:
 
 - `~/.agents/skills/`: Zed's native agent.
 - `~/.claude/skills/`: Claude Code, including Claude running through ACP in Zed.
+- `~/.pi/agent/skills/`: Pi.
 
 Other agents may use a different discovery directory or support different skill
 features. Check their documentation before adding another link destination.
@@ -19,12 +20,13 @@ shell startup files. Skill links use `force: false`, so an existing real file or
 folder is not deleted to make room for a link. Back up and deliberately migrate
 any existing skill with the same name before installing.
 
-Edit existing skills here. Both agents read the same files through their links.
+Edit existing skills here. All configured agents read the same files through
+their links.
 To add a skill, create `skills/<name>/SKILL.md`, include any supporting files in
 that folder, then run the installer to create its links. Only skill folders
 belong directly under `skills/`; do not nest them in category folders.
 
-If you rename or remove a skill, remove its old symlinks from both discovery
+If you rename or remove a skill, remove its old symlinks from all discovery
 directories. The existing installer does not clean those directories. Make sure
 a path is a symlink into this repository before removing it.
 

@@ -55,6 +55,11 @@
       glob: true
       create: true
       force: false
+    ~/.pi/agent/skills/:
+      path: agents/skills/*
+      glob: true
+      create: true
+      force: false
 
 - shell:
     - description: Build zed-pr-review
