@@ -229,7 +229,7 @@
           "always_allow": [
             // Shell & Unix utilities
             {
-              "pattern": "^(ls|cat|rg|grep|fd|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp|sleep|command|date)\\b",
+              "pattern": "^(ls|cat|rg|grep|fd|head|tail|sort|uniq|wc|jq|echo|tr|printf|base64|diff|cmp|sleep|command|date|md5)\\b",
             },
             {
               "pattern": "^(test|true|false)\\b",
