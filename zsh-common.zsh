@@ -32,3 +32,7 @@ set -o emacs
 bindkey '^[[3~' delete-char
 bindkey '^[[1;5D' backward-word
 bindkey '^[[1;5C' forward-word
+
+autoload -Uz compinit
+compinit
+source <(COMPLETE=zsh jj)
