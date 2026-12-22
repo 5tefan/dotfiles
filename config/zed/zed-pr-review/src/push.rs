@@ -8,7 +8,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::github::{BranchPr, BranchPrState, Client};
+use crate::github::{BranchPr, BranchPrState, Client, WorkflowRun};
 use crate::review_stack::BOOKMARK_PREFIX;
 
 const INTERNAL_BOOKMARK_PREFIX: &str = "zed-pr-review/";
@@ -46,6 +46,7 @@ pub struct PushOptions {
     pub force_new_pr: bool,
     pub ready: bool,
     pub allow_empty_description: bool,
+    pub rerun_checks: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -90,11 +91,22 @@ pub struct PushedBookmark {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RerunWorkflowRun {
+    pub bookmark: String,
+    pub pr_number: Option<u64>,
+    pub run_id: u64,
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PushReport {
     pub host: String,
     pub repo: String,
     pub dry_run: bool,
     pub stack: Vec<PushedBookmark>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rerun_runs: Vec<RerunWorkflowRun>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,6 +434,15 @@ pub fn run(client: &Client, opts: &PushOptions) -> Result<PushReport> {
         decisions.push((item, decision));
     }
 
+    let any_git_push = decisions.iter().any(|(item, _)| {
+        origin_bookmarks.get(&item.bookmark).is_none_or(|remote| {
+            remote.conflict || !remote.target.eq_ignore_ascii_case(&item.commit_id)
+        })
+    });
+    let any_pr_update = decisions
+        .iter()
+        .any(|(_, decision)| !matches!(decision, PrDecision::Unchanged { .. }));
+
     if !opts.dry_run {
         let bookmarks: Vec<&str> = decisions
             .iter()
@@ -466,11 +487,18 @@ pub fn run(client: &Client, opts: &PushOptions) -> Result<PushReport> {
         stack.push(entry);
     }
 
+    let rerun_runs = if opts.rerun_checks && !any_git_push && !any_pr_update {
+        rerun_failed_checks(client, &stack, opts.dry_run, !opts.json)?
+    } else {
+        Vec::new()
+    };
+
     let report = PushReport {
         host: client.host.clone(),
         repo: client.repo.clone(),
         dry_run: opts.dry_run,
         stack,
+        rerun_runs,
     };
 
     if opts.json {
@@ -1101,6 +1129,113 @@ fn print_entry(entry: &PushedBookmark, dry_run: bool) {
     }
 }
 
+fn is_failed_workflow_run(run: &WorkflowRun) -> bool {
+    if !run.status.eq_ignore_ascii_case("completed") {
+        return false;
+    }
+    match run.conclusion.as_deref() {
+        Some(conclusion) => !matches!(
+            conclusion.to_ascii_lowercase().as_str(),
+            "success" | "neutral" | "skipped" | "stale"
+        ),
+        None => false,
+    }
+}
+
+fn select_failed_workflow_runs(runs: &[WorkflowRun]) -> Vec<&WorkflowRun> {
+    let mut latest_by_key: HashMap<(u64, &str), &WorkflowRun> = HashMap::new();
+    for run in runs {
+        let key_id = if run.workflow_id > 0 {
+            run.workflow_id
+        } else {
+            run.id
+        };
+        let key = (key_id, run.event.as_str());
+        latest_by_key
+            .entry(key)
+            .and_modify(|existing| {
+                if run.id > existing.id {
+                    *existing = run;
+                }
+            })
+            .or_insert(run);
+    }
+
+    let mut failed: Vec<&WorkflowRun> = latest_by_key
+        .into_values()
+        .filter(|run| is_failed_workflow_run(run))
+        .collect();
+    failed.sort_by_key(|run| run.id);
+    failed
+}
+
+fn rerun_failed_checks(
+    client: &Client,
+    stack: &[PushedBookmark],
+    dry_run: bool,
+    verbose: bool,
+) -> Result<Vec<RerunWorkflowRun>> {
+    let mut seen_shas = HashSet::new();
+    let mut seen_run_ids = HashSet::new();
+    let mut rerun_runs = Vec::new();
+
+    for entry in stack {
+        if !seen_shas.insert(entry.head_sha.to_ascii_lowercase()) {
+            continue;
+        }
+        let runs = client.list_workflow_runs_for_sha(&entry.head_sha)?;
+        for run in select_failed_workflow_runs(&runs) {
+            if !seen_run_ids.insert(run.id) {
+                continue;
+            }
+            if !dry_run {
+                client.rerun_workflow_run(run.id).with_context(|| {
+                    format!(
+                        "Cannot re-run workflow `{}` (run {}) for `{}`",
+                        run.name, run.id, entry.bookmark
+                    )
+                })?;
+            }
+            let record = RerunWorkflowRun {
+                bookmark: entry.bookmark.clone(),
+                pr_number: entry.pr_number,
+                run_id: run.id,
+                name: run.name.clone(),
+                url: run.html_url.clone(),
+            };
+            if verbose {
+                print_rerun_entry(&record, dry_run);
+            }
+            rerun_runs.push(record);
+        }
+    }
+
+    if verbose && rerun_runs.is_empty() {
+        println!("No failed workflow runs to rerun.");
+    }
+
+    Ok(rerun_runs)
+}
+
+fn print_rerun_entry(entry: &RerunWorkflowRun, dry_run: bool) {
+    let status = if dry_run { "would rerun" } else { "rerun" };
+    let pr_prefix = entry
+        .pr_number
+        .map(|num| format!("#{num} "))
+        .unwrap_or_default();
+    if entry.url.is_empty() {
+        println!(
+            "{status}: {pr_prefix}({}) {} (run {})",
+            entry.bookmark, entry.name, entry.run_id
+        );
+    } else {
+        println!(
+            "{status}: {pr_prefix}({}) {} {}",
+            entry.bookmark, entry.name, entry.url
+        );
+    }
+}
+
 fn read_pr_template(root: &Path) -> Result<String> {
     let path = root.join(".github/pull_request_template.md");
     if path.try_exists().unwrap_or(false) {
@@ -1576,5 +1711,42 @@ mod tests {
 
         origin.get_mut("stefan/1").unwrap().target = "b".repeat(40);
         assert!(verify_remote_refs(&decisions, &origin).is_ok());
+    }
+
+    #[test]
+    fn select_failed_workflow_runs_picks_only_latest_failed_completed_runs() {
+        let mk =
+            |id, workflow_id, name: &str, event: &str, status: &str, conclusion: Option<&str>| {
+                WorkflowRun {
+                    id,
+                    workflow_id,
+                    name: name.to_owned(),
+                    event: event.to_owned(),
+                    status: status.to_owned(),
+                    conclusion: conclusion.map(str::to_owned),
+                    html_url: format!("https://github.com/o/r/actions/runs/{id}"),
+                }
+            };
+
+        let runs = vec![
+            // Older failed run superseded by a newer passing run of the same workflow/event.
+            mk(10, 1, "CI", "pull_request", "completed", Some("failure")),
+            mk(11, 1, "CI", "pull_request", "completed", Some("success")),
+            // Failing completed run -> should be selected.
+            mk(20, 2, "Tests", "pull_request", "completed", Some("failure")),
+            // Timed-out completed run -> should be selected.
+            mk(21, 3, "E2E", "pull_request", "completed", Some("timed_out")),
+            // Still in progress -> should NOT be selected.
+            mk(22, 4, "Lint", "pull_request", "in_progress", None),
+            // Neutral / skipped / stale -> should NOT be selected.
+            mk(23, 5, "Docs", "pull_request", "completed", Some("skipped")),
+            mk(24, 6, "Old", "pull_request", "completed", Some("stale")),
+        ];
+
+        let selected: Vec<u64> = select_failed_workflow_runs(&runs)
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(selected, vec![20, 21]);
     }
 }

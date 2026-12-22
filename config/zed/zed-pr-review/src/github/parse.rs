@@ -1,6 +1,6 @@
 //! Validation, URL/spec parsing, and REST response mapping for GitHub resources.
 
-use super::{BranchPr, BranchPrState, RecordedRevision};
+use super::{BranchPr, BranchPrState, RecordedRevision, WorkflowRun};
 use crate::model::PullRequest;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -478,6 +478,51 @@ pub(super) fn map_branch_pr(value: &Value, target: &Target) -> Result<BranchPr> 
         base_ref: base_ref.to_owned(),
         url: url.to_owned(),
         author: author.to_owned(),
+    })
+}
+
+pub(super) fn map_workflow_run(value: &Value) -> Result<WorkflowRun> {
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|id| *id > 0)
+        .context("GitHub workflow run response is missing positive field id")?;
+    let workflow_id = value
+        .get("workflow_id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("workflow")
+        .to_owned();
+    let event = value
+        .get("event")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let conclusion = value
+        .get("conclusion")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let html_url = value
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    Ok(WorkflowRun {
+        id,
+        workflow_id,
+        name,
+        event,
+        status,
+        conclusion,
+        html_url,
     })
 }
 

@@ -98,7 +98,7 @@
   },
   {
     "label": "PR: push stack",
-    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review push",
+    "command": "~/.config/zed/zed-pr-review/target/release/zed-pr-review push --rerun-checks",
     "cwd": "$ZED_WORKTREE_ROOT",
     "save": "all",
     "reveal": "always",

@@ -25,17 +25,17 @@ The tasks in `../tasks.json` run `~/.config/zed/zed-pr-review/target/release/zed
 
 ## Zed Tasks and Shortcuts
 
-| Task                  | Shortcut     | Context | Purpose                                                                                 |
-| --------------------- | ------------ | ------- | --------------------------------------------------------------------------------------- |
-| `PR: open for review` | Ctrl-Shift-G | Global  | Discover the PR stack, build `review/pr-*` revisions, and check out the target PR.      |
-| `PR: add comment`     | Ctrl-Shift-C | Editor  | Save an inline comment for the current selection locally (offline).                     |
-| `PR: finish review`   | Ctrl-Shift-X | Global  | Open the finish menu: abandon draft, comment, approve, request changes, or close stack. |
-| `PR: list comments`   | None         | —       | List saved comments, receipts, and recovery status for the current PR.                  |
-| `jj l`                | Ctrl-Shift-L | Global  | Live clickable `jj l` viewer with review status badges.                                 |
-| `jj sb`               | Ctrl-Shift-J | Global  | Step down the stack (`jj sb`).                                                          |
-| `jj sf`               | Ctrl-Shift-K | Global  | Step up the stack (`jj sf`).                                                            |
-| `jj revision ready`   | Ctrl-Shift-R | Global  | Mark the checked-out PR ready for review and optionally request a reviewer.             |
-| `PR: push stack`      | Ctrl-Shift-P | Global  | Push the current `jj` bookmark stack to `origin` and create or retarget GitHub PRs.     |
+| Task                  | Shortcut     | Context | Purpose                                                                                                                              |
+| --------------------- | ------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `PR: open for review` | Ctrl-Shift-G | Global  | Discover the PR stack, build `review/pr-*` revisions, and check out the target PR.                                                   |
+| `PR: add comment`     | Ctrl-Shift-C | Editor  | Save an inline comment for the current selection locally (offline).                                                                  |
+| `PR: finish review`   | Ctrl-Shift-X | Global  | Open the finish menu: abandon draft, comment, approve, request changes, or close stack.                                              |
+| `PR: list comments`   | None         | —       | List saved comments, receipts, and recovery status for the current PR.                                                               |
+| `jj l`                | Ctrl-Shift-L | Global  | Live clickable `jj l` viewer with review status badges.                                                                              |
+| `jj sb`               | Ctrl-Shift-J | Global  | Step down the stack (`jj sb`).                                                                                                       |
+| `jj sf`               | Ctrl-Shift-K | Global  | Step up the stack (`jj sf`).                                                                                                         |
+| `jj revision ready`   | Ctrl-Shift-R | Global  | Mark the checked-out PR ready for review and optionally request a reviewer.                                                          |
+| `PR: push stack`      | Ctrl-Shift-P | Global  | Push the current `jj` bookmark stack to `origin`, create or retarget GitHub PRs, and re-run failed workflow runs if nothing changed. |
 
 ## How the Review Stack Works
 

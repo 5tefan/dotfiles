@@ -21,7 +21,7 @@ use crate::model::{ChangedFile, PullRequest};
 use anyhow::{Context, Result, bail, ensure};
 use parse::{
     ListedPr, Target, check_file_count, decode_pages, explicit_target, has_pending_review,
-    map_branch_pr, map_pr, map_repo_view, parse_pr_spec, parse_repo_spec,
+    map_branch_pr, map_pr, map_repo_view, map_workflow_run, parse_pr_spec, parse_repo_spec,
     percent_encode_query_value, required_string, select_discovery_bookmark, select_pr,
     validate_host, validate_path,
 };
@@ -91,6 +91,17 @@ pub struct BranchPr {
     pub base_ref: String,
     pub url: String,
     pub author: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRun {
+    pub id: u64,
+    pub workflow_id: u64,
+    pub name: String,
+    pub event: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub html_url: String,
 }
 
 pub(super) struct RecordedRevision {
@@ -468,6 +479,35 @@ impl Client {
         );
         let response = self.send_json("PATCH", &endpoint, &Value::Object(map))?;
         map_branch_pr(&response, &self.target())
+    }
+
+    /// List GitHub Actions workflow runs for a commit SHA in this repository.
+    pub fn list_workflow_runs_for_sha(&self, head_sha: &str) -> Result<Vec<WorkflowRun>> {
+        self.validate_target()?;
+        validate_sha(head_sha)?;
+        let endpoint = format!(
+            "repos/{}/actions/runs?head_sha={head_sha}&per_page=100",
+            self.repo
+        );
+        let response = self.get(&endpoint)?;
+        let runs = response
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .context("Invalid GitHub workflow runs response")?;
+        runs.iter().map(map_workflow_run).collect()
+    }
+
+    /// Re-run all jobs in a GitHub Actions workflow run.
+    pub fn rerun_workflow_run(&self, run_id: u64) -> Result<()> {
+        self.validate_target()?;
+        ensure!(run_id > 0, "Workflow run ID must be positive");
+        let endpoint = format!("repos/{}/actions/runs/{run_id}/rerun", self.repo);
+        let mut command = self.api_command("POST", &endpoint)?;
+        run(
+            &mut command,
+            "re-run GitHub Actions workflow run (check gh authentication and repository access)",
+        )?;
+        Ok(())
     }
 
     pub(crate) fn request_reviewer(&self, pr: &PullRequest, reviewer: &str) -> Result<()> {

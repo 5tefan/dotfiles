@@ -100,6 +100,9 @@ enum Action {
         /// Allow pushing bookmarks whose commit description is empty
         #[arg(long)]
         allow_empty_description: bool,
+        /// Re-run all jobs for failed workflow runs when no push or PR update occurs
+        #[arg(long)]
+        rerun_checks: bool,
     },
     /// Finish or abandon the current PR review, or close the review stack
     Finish,
@@ -499,6 +502,7 @@ fn run(cli: Cli) -> Result<()> {
             force_new_pr,
             ready,
             allow_empty_description,
+            rerun_checks,
         } => {
             ensure!(
                 cli.draft_dir.is_none(),
@@ -523,6 +527,7 @@ fn run(cli: Cli) -> Result<()> {
                 force_new_pr: *force_new_pr,
                 ready: *ready,
                 allow_empty_description: *allow_empty_description,
+                rerun_checks: *rerun_checks,
             };
             push::run(&client, &opts)?;
             Ok(())

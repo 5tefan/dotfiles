@@ -130,7 +130,8 @@ impl PushFixture {
             serde_json::to_vec_pretty(&json!({
                 "user": "stefan",
                 "next_number": 100,
-                "pulls": []
+                "pulls": [],
+                "workflow_runs": []
             }))?,
         )?;
         fs::write(&gh_calls, "")?;
@@ -268,6 +269,27 @@ if args and args[0] == "api":
                 print(json.dumps(p))
                 sys.exit(0)
         sys.stderr.write(f"PR #{{num}} not found\n")
+        sys.exit(1)
+
+    if path == f"repos/{{REPO}}/actions/runs" and method == "GET":
+        head_sha = qs.get("head_sha", [None])[0]
+        matches = [
+            r for r in state.get("workflow_runs", [])
+            if not head_sha or r.get("head_sha", "").lower() == head_sha.lower()
+        ]
+        print(json.dumps({{"total_count": len(matches), "workflow_runs": matches}}))
+        sys.exit(0)
+
+    if path.startswith(f"repos/{{REPO}}/actions/runs/") and path.endswith("/rerun") and method == "POST":
+        run_id = int(path.rsplit("/", 2)[1])
+        for r in state.get("workflow_runs", []):
+            if r["id"] == run_id:
+                r["status"] = "queued"
+                r["conclusion"] = None
+                save_state(state)
+                print(json.dumps({{}}))
+                sys.exit(0)
+        sys.stderr.write(f"Workflow run {{run_id}} not found\n")
         sys.exit(1)
 
 sys.stderr.write(f"Unhandled gh invocation: {{args}}\n")
@@ -769,5 +791,116 @@ fi
     assert_eq!(stack[0]["base"], "main");
     assert_eq!(stack[6]["bookmark"], "stefan/stack7");
     assert_eq!(stack[6]["base"], "stefan/stack6");
+    Ok(())
+}
+
+#[test]
+fn rerun_checks_only_reruns_failed_runs_when_push_is_noop() -> Result<()> {
+    let fx = PushFixture::new()?;
+    fx.add_commit("main", "a.txt", "a\n", "First feature", "stefan/feat1")?;
+
+    // Initial push with --rerun-checks should NOT query or rerun workflow runs.
+    let out = fx.run_push(&["--rerun-checks", "--json"])?;
+    assert!(
+        out.status.success(),
+        "initial push failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    let head_sha = report["stack"][0]["head_sha"].as_str().unwrap().to_owned();
+    assert!(report.get("rerun_runs").is_none());
+    assert!(
+        fx.read_calls()?.iter().all(|c| !c["endpoint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("actions/runs")),
+        "should not query workflow runs when a push happened"
+    );
+
+    // Seed one failed run, one passing run, and one in-progress run for this head_sha.
+    let mut state = fx.read_state()?;
+    state["workflow_runs"] = json!([
+        {
+            "id": 501,
+            "workflow_id": 10,
+            "name": "CI",
+            "head_sha": head_sha,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "failure",
+            "html_url": format!("https://github.com/{REPO}/actions/runs/501")
+        },
+        {
+            "id": 502,
+            "workflow_id": 11,
+            "name": "Lint",
+            "head_sha": head_sha,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": format!("https://github.com/{REPO}/actions/runs/502")
+        },
+        {
+            "id": 503,
+            "workflow_id": 12,
+            "name": "Deploy",
+            "head_sha": head_sha,
+            "event": "pull_request",
+            "status": "in_progress",
+            "conclusion": null,
+            "html_url": format!("https://github.com/{REPO}/actions/runs/503")
+        }
+    ]);
+    fx.write_state(&state)?;
+
+    // Dry-run on no-op push previews the rerun without mutating GitHub.
+    fx.clear_calls()?;
+    let dry = fx.run_push(&["--rerun-checks", "--dry-run", "--json"])?;
+    assert!(dry.status.success());
+    let dry_report: Value = serde_json::from_slice(&dry.stdout)?;
+    assert_eq!(dry_report["rerun_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(dry_report["rerun_runs"][0]["run_id"], 501);
+    assert!(
+        fx.read_calls()?.iter().all(|c| c["method"] == "GET"),
+        "dry-run must not POST rerun"
+    );
+
+    // Real no-op push with --rerun-checks reruns only the failed workflow run (501).
+    fx.clear_calls()?;
+    let out2 = fx.run_push(&["--rerun-checks", "--json"])?;
+    assert!(
+        out2.status.success(),
+        "noop rerun push failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let report2: Value = serde_json::from_slice(&out2.stdout)?;
+    assert_eq!(report2["stack"][0]["action"], "unchanged");
+    let rerun_runs = report2["rerun_runs"].as_array().unwrap();
+    assert_eq!(rerun_runs.len(), 1);
+    assert_eq!(rerun_runs[0]["run_id"], 501);
+    assert_eq!(rerun_runs[0]["name"], "CI");
+
+    let posts: Vec<_> = fx
+        .read_calls()?
+        .into_iter()
+        .filter(|c| c["method"] == "POST")
+        .collect();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0]["endpoint"],
+        format!("repos/{REPO}/actions/runs/501/rerun")
+    );
+
+    // Running again now that 501 is queued makes zero POST calls.
+    fx.clear_calls()?;
+    let out3 = fx.run_push(&["--rerun-checks", "--json"])?;
+    assert!(out3.status.success());
+    let report3: Value = serde_json::from_slice(&out3.stdout)?;
+    assert!(report3.get("rerun_runs").is_none());
+    assert!(
+        fx.read_calls()?.iter().all(|c| c["method"] == "GET"),
+        "no failed runs left, expected zero mutations"
+    );
+
     Ok(())
 }
