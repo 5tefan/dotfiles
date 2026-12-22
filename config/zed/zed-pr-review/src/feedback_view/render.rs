@@ -11,9 +11,10 @@ use crate::feedback::{self, FeedbackDraft, IndexedThread};
 use crate::github::Client;
 use crate::highlight::highlight_code_line;
 use crate::log_data::is_valid_pr_url;
-use crate::markdown::render_markdown;
+use crate::markdown::{LinkRange, render_markdown_with_links};
 use crate::model::{Comment, PrLink};
 use crate::tui::plain_status;
+use crate::tui_select::{SelectablePane, TextSelection, VisualLink, WrappedLines};
 
 use super::state::{
     AppState, FocusTarget, HitAction, HitRegion, ListItem, PendingAction, SelectedItem,
@@ -145,6 +146,9 @@ pub(super) fn draw(
     client: &Client,
     app: &mut AppState,
     hit_regions: &mut Vec<HitRegion>,
+    selection: &TextSelection,
+    panes: &mut Vec<SelectablePane>,
+    visual_links: &mut Vec<VisualLink>,
 ) {
     let area = frame.area();
     if area.height < 4 || area.width < 16 {
@@ -162,27 +166,49 @@ pub(super) fn draw(
     let (title_line, title_hit) = build_title_bar(app, title_area);
     frame.render_widget(Paragraph::new(title_line), title_area);
     if let Some(hit) = title_hit {
+        if let HitAction::OpenPr(ref link) = hit.action {
+            visual_links.push(VisualLink {
+                id: usize::MAX,
+                rect: hit.rect,
+                url: link.url.clone(),
+            });
+        }
         hit_regions.push(hit);
     }
 
     let [list_area, detail_area] = split_body_layout(body_area, app.rows.len());
 
-    draw_list(frame, app, list_area, hit_regions);
-    draw_detail(frame, client, app, detail_area, hit_regions);
+    draw_list(frame, app, list_area, hit_regions, panes);
+    draw_detail(
+        frame,
+        client,
+        app,
+        detail_area,
+        hit_regions,
+        panes,
+        visual_links,
+    );
 
     frame.render_widget(Paragraph::new(plain_status(&app.status)), status_area);
     let help = if !app.is_review_mode() && app.current_change_id.is_some() {
-        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open · r: reply · x: resolve · p: post · a: all · s: stack/PR · f: refresh · q: quit"
+        "j/k: list · Tab/h/l: focus · Space: trigger · Drag: copy · Cmd-click: open link · o/O: open · r: reply · x: resolve · p: post · a: all · s: stack/PR · f: refresh · q: quit"
     } else {
-        "j/k: list · Tab/h/l: focus · Space: trigger · o/O: open · r: reply/edit · x: resolve · p: post · a: all · f: refresh · q: quit"
+        "j/k: list · Tab/h/l: focus · Space: trigger · Drag: copy · Cmd-click: open link · o/O: open · r: reply/edit · x: resolve · p: post · a: all · f: refresh · q: quit"
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
         help_area,
     );
+    selection.highlight(frame.buffer_mut());
 }
 
-fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mut Vec<HitRegion>) {
+fn draw_list(
+    frame: &mut Frame,
+    app: &mut AppState,
+    area: Rect,
+    hit_regions: &mut Vec<HitRegion>,
+    panes: &mut Vec<SelectablePane>,
+) {
     let block = Block::default().borders(Borders::ALL).title(" Threads ");
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -229,6 +255,7 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
         }
     }
 
+    let mut visible_lines: Vec<Line<'static>> = Vec::with_capacity(visible_height);
     for (offset, row_idx) in (app.list_scroll..app.rows.len())
         .take(visible_height)
         .enumerate()
@@ -239,15 +266,14 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
 
         match &app.rows[row_idx] {
             ListItem::Header(title) => {
-                frame.render_widget(
-                    Paragraph::new(Line::styled(
-                        format!("▸ {title}"),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    )),
-                    row_rect,
+                let line = Line::styled(
+                    format!("▸ {title}"),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 );
+                visible_lines.push(line.clone());
+                frame.render_widget(Paragraph::new(line), row_rect);
             }
             ListItem::Item(SelectedItem::ReviewComment {
                 comment_index,
@@ -276,6 +302,7 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
                 }
                 spans.push(Span::styled(preview, base_style.fg(Color::Gray)));
                 let line = Line::from(spans);
+                visible_lines.push(line.clone());
                 frame.render_widget(Paragraph::new(line), row_rect);
                 hit_regions.push(HitRegion {
                     rect: row_rect,
@@ -332,7 +359,9 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
 
                 let text_width = inner.width.saturating_sub(btn_width + 1);
                 let text_rect = Rect::new(inner.x, y, text_width, 1);
-                frame.render_widget(Paragraph::new(Line::from(spans)), text_rect);
+                let line = Line::from(spans);
+                visible_lines.push(line.clone());
+                frame.render_widget(Paragraph::new(line), text_rect);
                 hit_regions.push(HitRegion {
                     rect: row_rect,
                     action: HitAction::SelectRow(row_idx),
@@ -359,16 +388,18 @@ fn draw_list(frame: &mut Frame, app: &mut AppState, area: Rect, hit_regions: &mu
             }
         }
     }
+    panes.push(SelectablePane::from_lines(inner, &visible_lines, 0));
 }
 
 pub(super) fn render_thread_body_lines(
     item: &IndexedThread,
     draft: Option<&FeedbackDraft>,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<LinkRange>) {
     let file_ext = Path::new(&item.thread.path)
         .extension()
         .and_then(|e| e.to_str());
     let mut body_lines: Vec<Line<'static>> = Vec::new();
+    let mut body_links: Vec<LinkRange> = Vec::new();
     for comment in &item.thread.comments {
         body_lines.push(Line::from(vec![
             Span::styled(
@@ -382,12 +413,14 @@ pub(super) fn render_thread_body_lines(
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
-        body_lines.extend(render_markdown(
-            &comment.body,
-            "  ",
-            Style::default(),
-            file_ext,
-        ));
+        let offset = body_lines.len();
+        let (md_lines, md_links) =
+            render_markdown_with_links(&comment.body, "  ", Style::default(), file_ext);
+        body_lines.extend(md_lines);
+        body_links.extend(md_links.into_iter().map(|mut l| {
+            l.line += offset;
+            l
+        }));
         body_lines.push(Line::from(""));
     }
     if let Some(draft) = draft {
@@ -415,12 +448,18 @@ pub(super) fn render_thread_body_lines(
                     .add_modifier(Modifier::BOLD),
             ));
             body_lines.push(Line::from(header_spans));
-            body_lines.extend(render_markdown(
+            let offset = body_lines.len();
+            let (md_lines, md_links) = render_markdown_with_links(
                 reply,
                 "  ",
                 Style::default().fg(Color::Green),
                 file_ext,
-            ));
+            );
+            body_lines.extend(md_lines);
+            body_links.extend(md_links.into_iter().map(|mut l| {
+                l.line += offset;
+                l
+            }));
             body_lines.push(Line::from(""));
         }
         if draft.resolve {
@@ -432,13 +471,13 @@ pub(super) fn render_thread_body_lines(
             ));
         }
     }
-    body_lines
+    (body_lines, body_links)
 }
 
 pub(super) fn render_review_comment_body_lines(
     comment_index: usize,
     comment: &Comment,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<LinkRange>) {
     let file_ext = Path::new(&comment.path)
         .extension()
         .and_then(|e| e.to_str());
@@ -470,13 +509,18 @@ pub(super) fn render_review_comment_body_lines(
             .add_modifier(Modifier::BOLD),
     ));
     body_lines.push(Line::from(header_spans));
-    body_lines.extend(render_markdown(
-        &comment.body,
-        "  ",
-        Style::default(),
-        file_ext,
-    ));
-    body_lines
+    let offset = body_lines.len();
+    let (md_lines, md_links) =
+        render_markdown_with_links(&comment.body, "  ", Style::default(), file_ext);
+    body_lines.extend(md_lines);
+    let body_links = md_links
+        .into_iter()
+        .map(|mut l| {
+            l.line += offset;
+            l
+        })
+        .collect();
+    (body_lines, body_links)
 }
 
 fn draw_detail(
@@ -485,6 +529,8 @@ fn draw_detail(
     app: &mut AppState,
     area: Rect,
     hit_regions: &mut Vec<HitRegion>,
+    panes: &mut Vec<SelectablePane>,
+    visual_links: &mut Vec<VisualLink>,
 ) {
     let block = Block::default().borders(Borders::ALL).title(" Detail ");
     let inner = block.inner(area);
@@ -571,6 +617,8 @@ fn draw_detail(
             action: HitAction::OpenSnippetLine(end_line.unwrap_or(1)),
         });
     } else {
+        let mut code_lines: Vec<Line<'static>> = Vec::new();
+        let mut gutter_width: Option<u16> = None;
         for (idx, sline) in snippet_lines
             .iter()
             .take(snippet_inner.height as usize)
@@ -590,20 +638,32 @@ fn draw_detail(
             } else {
                 Style::default().fg(Color::DarkGray)
             };
-            spans.push(Span::styled(
-                format!(
-                    "{} {:>4} │ ",
-                    if sline.highlighted { ">" } else { " " },
-                    sline.line_no
-                ),
-                marker_style,
-            ));
+            let gutter = format!(
+                "{} {:>4} │ ",
+                if sline.highlighted { ">" } else { " " },
+                sline.line_no
+            );
+            let gw = unicode_width::UnicodeWidthStr::width(gutter.as_str()) as u16;
+            gutter_width = Some(gutter_width.map_or(gw, |prev| prev.min(gw)));
+            spans.push(Span::styled(gutter, marker_style));
             spans.extend(sline.spans.iter().cloned());
+            code_lines.push(Line::from(sline.spans.clone()));
             frame.render_widget(Paragraph::new(Line::from(spans)), row_rect);
             hit_regions.push(HitRegion {
                 rect: row_rect,
                 action: HitAction::OpenSnippetLine(sline.line_no),
             });
+        }
+        if let Some(gw) = gutter_width
+            && snippet_inner.width > gw
+        {
+            let code_rect = Rect::new(
+                snippet_inner.x + gw,
+                snippet_inner.y,
+                snippet_inner.width - gw,
+                snippet_inner.height,
+            );
+            panes.push(SelectablePane::from_lines(code_rect, &code_lines, 0));
         }
     }
 
@@ -611,57 +671,40 @@ fn draw_detail(
     draw_action_bar(frame, app, selected, actions_area, hit_regions);
 
     // 3. Thread comments / staged reply / review comment body (cached Markdown preview).
-    let body_lines = app
+    let (body_lines, body_links) = app
         .body_cache
         .as_ref()
-        .map(|c| c.lines.clone())
+        .map(|c| (c.lines.clone(), c.links.clone()))
         .unwrap_or_default();
 
-    let total_lines = wrapped_line_count(&body_lines, comments_area.width);
+    let wrapped = WrappedLines::wrap(&body_lines, comments_area.width);
+    let total_lines = wrapped.len();
     let max_scroll = total_lines
         .saturating_sub(comments_area.height as usize)
         .min(u16::MAX as usize) as u16;
     app.detail_max_scroll = max_scroll;
     app.detail_scroll = app.detail_scroll.min(max_scroll);
 
+    let projected_links =
+        wrapped.visible_links(comments_area, app.detail_scroll as usize, &body_links);
+    for link in &projected_links {
+        hit_regions.push(HitRegion {
+            rect: link.rect,
+            action: HitAction::OpenUrl(link.url.clone()),
+        });
+    }
+    visual_links.extend(projected_links);
+
+    panes.push(SelectablePane::from_wrapped(
+        comments_area,
+        &wrapped,
+        app.detail_scroll as usize,
+    ));
+
     frame.render_widget(
-        Paragraph::new(Text::from(body_lines))
-            .wrap(Wrap { trim: false })
-            .scroll((app.detail_scroll, 0)),
+        Paragraph::new(Text::from(wrapped.visual_lines().to_vec())).scroll((app.detail_scroll, 0)),
         comments_area,
     );
-}
-
-fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
-    let max_width = width.max(1) as usize;
-    lines
-        .iter()
-        .map(|line| {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if text.is_empty() {
-                return 1;
-            }
-            let mut rows = 1usize;
-            let mut col = 0usize;
-            for word in text.split_inclusive(char::is_whitespace) {
-                let w = unicode_width::UnicodeWidthStr::width(word);
-                if col > 0 && col + w > max_width {
-                    rows += 1;
-                    col = 0;
-                }
-                if w > max_width {
-                    rows += (w - 1) / max_width;
-                    col = w % max_width;
-                    if col == 0 {
-                        col = max_width;
-                    }
-                } else {
-                    col += w;
-                }
-            }
-            rows
-        })
-        .sum()
 }
 
 fn draw_action_bar(
@@ -1203,7 +1246,7 @@ mod tests {
 
     #[test]
     fn mouse_scroll_scrolls_detail_content_without_changing_selected_thread() {
-        use crossterm::event::MouseEventKind;
+        use crossterm::event::{KeyModifiers, MouseEventKind};
 
         let mut app = AppState::new(
             sample_index(),
@@ -1215,12 +1258,16 @@ mod tests {
         app.detail_max_scroll = 8;
         let initial_row = app.selected_row;
         let mut pending = None;
+        let mut selection = TextSelection::default();
 
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollDown,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
@@ -1231,16 +1278,22 @@ mod tests {
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollDown,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollDown,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
@@ -1251,8 +1304,11 @@ mod tests {
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollUp,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
@@ -1260,21 +1316,178 @@ mod tests {
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollUp,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
         handle_mouse(
             &mut app,
             MouseEventKind::ScrollUp,
+            KeyModifiers::NONE,
             10,
             10,
+            &[],
+            &mut selection,
             &[],
             &mut pending,
         );
         assert_eq!(app.detail_scroll, 0);
         assert_eq!(app.selected_row, initial_row);
+    }
+
+    #[test]
+    fn mouse_drag_in_feedback_view_copies_wrapped_text_and_click_still_triggers_hit_region() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEventKind};
+
+        let mut app = AppState::new(
+            sample_index(),
+            HashMap::new(),
+            ViewMode::OwnStack,
+            None,
+            false,
+        );
+        let comments_rect = Rect::new(2, 10, 22, 6);
+        let lines = vec![Line::from(
+            "  Please rename foo_bar to baz_qux for clarity.",
+        )];
+        let wrapped = WrappedLines::wrap(&lines, comments_rect.width);
+        let panes = vec![SelectablePane::from_wrapped(comments_rect, &wrapped, 0)];
+        let hit_regions = vec![
+            HitRegion {
+                rect: Rect::new(2, 2, 20, 1),
+                action: HitAction::SelectRow(2),
+            },
+            HitRegion {
+                rect: Rect::new(4, 10, 10, 1),
+                action: HitAction::OpenUrl("https://example.com/docs".into()),
+            },
+        ];
+        let mut selection = TextSelection::default();
+        let mut pending = None;
+
+        // Drag across wrapped rows in the comments pane.
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            KeyModifiers::NONE,
+            4,
+            10,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            KeyModifiers::NONE,
+            23,
+            12,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        let outcome = handle_mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            KeyModifiers::NONE,
+            23,
+            12,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        assert_eq!(
+            outcome.copy_text.as_deref(),
+            Some("Please rename foo_bar to baz_qux for clarity.")
+        );
+        assert_eq!(outcome.open_url, None);
+
+        // Plain click on a comment link does NOT open the browser.
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            KeyModifiers::NONE,
+            5,
+            10,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        let plain_click = handle_mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            KeyModifiers::NONE,
+            5,
+            10,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        assert_eq!(plain_click.open_url, None);
+
+        // Cmd-click (SUPER) or Ctrl-click (CONTROL) on a comment link opens it.
+        for modifier in [KeyModifiers::SUPER, KeyModifiers::CONTROL] {
+            handle_mouse(
+                &mut app,
+                MouseEventKind::Down(MouseButton::Left),
+                modifier,
+                5,
+                10,
+                &hit_regions,
+                &mut selection,
+                &panes,
+                &mut pending,
+            );
+            let mod_click = handle_mouse(
+                &mut app,
+                MouseEventKind::Up(MouseButton::Left),
+                modifier,
+                5,
+                10,
+                &hit_regions,
+                &mut selection,
+                &panes,
+                &mut pending,
+            );
+            assert_eq!(
+                mod_click.open_url.as_deref(),
+                Some("https://example.com/docs")
+            );
+        }
+
+        // Single click on a hit region outside panes still activates on mouse-up.
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            KeyModifiers::NONE,
+            5,
+            2,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        handle_mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            KeyModifiers::NONE,
+            5,
+            2,
+            &hit_regions,
+            &mut selection,
+            &panes,
+            &mut pending,
+        );
+        assert_eq!(app.selected_row, Some(2));
     }
 
     #[test]

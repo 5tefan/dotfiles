@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 
 use crate::feedback::{self, FeedbackDraft, FeedbackIndex, IndexedGroup, IndexedThread};
 use crate::github::Client;
+use crate::markdown::LinkRange;
 use crate::model::{Comment, PrLink, PullRequest, ThreadComment};
 use crate::store::Draft;
 use crate::tui::plain_status;
@@ -89,6 +90,7 @@ pub(super) enum HitAction {
     ToggleRowResolve(usize),
     OpenSnippetLine(u32),
     OpenPr(PrLink),
+    OpenUrl(String),
     Trigger(PendingAction),
 }
 
@@ -142,6 +144,7 @@ pub(super) enum DetailBodyKey {
 pub(super) struct DetailBodyCache {
     pub(super) key: DetailBodyKey,
     pub(super) lines: Vec<Line<'static>>,
+    pub(super) links: Vec<LinkRange>,
 }
 
 impl DetailBodyCache {
@@ -394,7 +397,7 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|c| c.matches_thread(item, comments_hash, draft));
                 if !body_hit {
-                    let lines = render_thread_body_lines(item, draft);
+                    let (lines, links) = render_thread_body_lines(item, draft);
                     self.body_cache = Some(DetailBodyCache {
                         key: DetailBodyKey::Thread {
                             pr_number: item.pr_number,
@@ -406,6 +409,7 @@ impl AppState {
                             resolve: draft.is_some_and(|d| d.resolve),
                         },
                         lines,
+                        links,
                     });
                 }
             }
@@ -418,13 +422,14 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|c| c.matches_review_comment(*comment_index, comment));
                 if !body_hit {
-                    let lines = render_review_comment_body_lines(*comment_index, comment);
+                    let (lines, links) = render_review_comment_body_lines(*comment_index, comment);
                     self.body_cache = Some(DetailBodyCache {
                         key: DetailBodyKey::ReviewComment {
                             comment_index: *comment_index,
                             comment: comment.clone(),
                         },
                         lines,
+                        links,
                     });
                 }
             }

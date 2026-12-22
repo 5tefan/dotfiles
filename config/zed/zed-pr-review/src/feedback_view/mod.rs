@@ -24,12 +24,16 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::feedback::{self, FeedbackIndex};
 use crate::github::Client;
-use crate::log_view::open_url_in_browser;
+use crate::log_view::{open_url_in_browser, open_web_url_in_browser};
 use crate::message::review_summary;
 use crate::model::{Comment, PullRequest};
 use crate::review_stack;
 use crate::store::Store;
-use crate::tui::{Screen, plain_status};
+use crate::tui::{Screen, copy_to_clipboard, plain_status};
+use crate::tui_select::{
+    ReleaseOutcome, SelectablePane, TextSelection, VisualLink, emit_osc8_hyperlinks,
+    format_copied_status,
+};
 
 pub use state::FocusTarget;
 
@@ -110,6 +114,9 @@ pub fn run(
     }
 
     let mut hit_regions: Vec<HitRegion> = Vec::new();
+    let mut panes: Vec<SelectablePane> = Vec::new();
+    let mut visual_links: Vec<VisualLink> = Vec::new();
+    let mut selection = TextSelection::default();
     let mut dirty = true;
 
     loop {
@@ -179,9 +186,20 @@ pub fn run(
 
         if dirty && let Some(term) = terminal.as_mut() {
             hit_regions.clear();
+            panes.clear();
+            visual_links.clear();
             term.draw(|frame| {
-                draw(frame, &active_client, &mut app, &mut hit_regions);
+                draw(
+                    frame,
+                    &active_client,
+                    &mut app,
+                    &mut hit_regions,
+                    &selection,
+                    &mut panes,
+                    &mut visual_links,
+                );
             })?;
+            emit_osc8_hyperlinks(term.current_buffer_mut(), &visual_links)?;
             dirty = false;
         }
 
@@ -190,26 +208,49 @@ pub fn run(
         }
 
         let mut pending: Option<PendingAction> = None;
+        let mut mouse_outcome = MouseOutcome::default();
         match event::read()? {
-            Event::Resize(_, _) => dirty = true,
+            Event::Resize(_, _) => {
+                selection.clear();
+                dirty = true;
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                selection.clear();
                 if handle_key(&mut app, key, &mut pending) {
                     break;
                 }
                 dirty = true;
             }
             Event::Mouse(mouse) => {
-                handle_mouse(
+                mouse_outcome = handle_mouse(
                     &mut app,
                     mouse.kind,
+                    mouse.modifiers,
                     mouse.column,
                     mouse.row,
                     &hit_regions,
+                    &mut selection,
+                    &panes,
                     &mut pending,
                 );
                 dirty = true;
             }
             _ => {}
+        }
+
+        if let Some(text) = mouse_outcome.copy_text {
+            app.status = match copy_to_clipboard(&text) {
+                Ok(()) => format_copied_status(&text),
+                Err(error) => format!("Cannot copy selection: {error:#}"),
+            };
+            dirty = true;
+        }
+        if let Some(url) = mouse_outcome.open_url {
+            app.status = match open_web_url_in_browser(&url) {
+                Ok(()) => format!("Opened {url} in browser."),
+                Err(error) => format!("Cannot open link: {error:#}"),
+            };
+            dirty = true;
         }
 
         if let Some(action) = pending {
@@ -224,6 +265,7 @@ pub fn run(
             let checked_out = matches!(action, PendingAction::OpenCode { checkout: true, .. });
             let needs_terminal_suspend = matches!(action, PendingAction::EditOrReply);
             if needs_terminal_suspend {
+                selection.clear();
                 drop(terminal.take());
                 drop(screen.take());
             }
@@ -363,31 +405,66 @@ fn handle_key(app: &mut AppState, key: KeyEvent, pending: &mut Option<PendingAct
     false
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MouseOutcome {
+    pub(super) copy_text: Option<String>,
+    pub(super) open_url: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_mouse(
     app: &mut AppState,
     kind: MouseEventKind,
+    modifiers: KeyModifiers,
     col: u16,
     row: u16,
     regions: &[HitRegion],
+    selection: &mut TextSelection,
+    panes: &[SelectablePane],
     pending: &mut Option<PendingAction>,
-) {
+) -> MouseOutcome {
     match kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            handle_click(app, col, row, regions, pending);
+            selection.press(col, row, panes);
+            MouseOutcome::default()
         }
-        MouseEventKind::ScrollDown => app.scroll_detail(3),
-        MouseEventKind::ScrollUp => app.scroll_detail(-3),
-        _ => {}
+        MouseEventKind::Drag(MouseButton::Left) => {
+            selection.drag(col, row);
+            MouseOutcome::default()
+        }
+        MouseEventKind::Up(MouseButton::Left) => match selection.release(col, row, panes) {
+            ReleaseOutcome::Selected(text) => MouseOutcome {
+                copy_text: Some(text),
+                open_url: None,
+            },
+            ReleaseOutcome::EmptyDrag => MouseOutcome::default(),
+            ReleaseOutcome::Click => MouseOutcome {
+                copy_text: None,
+                open_url: handle_click(app, modifiers, col, row, regions, pending),
+            },
+        },
+        MouseEventKind::ScrollDown => {
+            selection.clear();
+            app.scroll_detail(3);
+            MouseOutcome::default()
+        }
+        MouseEventKind::ScrollUp => {
+            selection.clear();
+            app.scroll_detail(-3);
+            MouseOutcome::default()
+        }
+        _ => MouseOutcome::default(),
     }
 }
 
 fn handle_click(
     app: &mut AppState,
+    modifiers: KeyModifiers,
     col: u16,
     row: u16,
     regions: &[HitRegion],
     pending: &mut Option<PendingAction>,
-) {
+) -> Option<String> {
     // Check in reverse order so more-specific regions (like inline [Resolve] button) win over row selection.
     for region in regions.iter().rev() {
         if col >= region.rect.x
@@ -426,6 +503,11 @@ fn handle_click(
                         Err(error) => format!("Cannot open PR #{}: {error:#}", link.number),
                     };
                 }
+                HitAction::OpenUrl(url) => {
+                    if modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::CONTROL) {
+                        return Some(url.clone());
+                    }
+                }
                 HitAction::Trigger(PendingAction::PostThread) => {
                     *pending = app.request_post_selected();
                 }
@@ -434,9 +516,10 @@ fn handle_click(
                     *pending = Some(*action);
                 }
             }
-            return;
+            return None;
         }
     }
+    None
 }
 
 fn resolve_comment_index(
@@ -639,10 +722,7 @@ fn execute_action(
                     .groups
                     .iter_mut()
                     .find(|g| g.pr_number == item.pr_number)
-                    && let Some(slot) = group
-                        .threads
-                        .iter_mut()
-                        .find(|t| t.id == item.thread.id)
+                    && let Some(slot) = group.threads.iter_mut().find(|t| t.id == item.thread.id)
                 {
                     *slot = result.updated_thread;
                 }
@@ -651,14 +731,20 @@ fn execute_action(
                 app.rebuild_rows(Some(&item.thread.id));
                 Ok(match (result.posted_reply, result.resolved_thread) {
                     (true, true) => {
-                        format!("Posted reply and resolved thread on PR #{}.", item.pr_number)
+                        format!(
+                            "Posted reply and resolved thread on PR #{}.",
+                            item.pr_number
+                        )
                     }
                     (true, false) => format!("Posted reply to PR #{} on GitHub.", item.pr_number),
                     (false, true) => {
                         format!("Resolved thread on PR #{} on GitHub.", item.pr_number)
                     }
                     (false, false) if result.already_resolved => {
-                        format!("Thread on PR #{} was already resolved on GitHub.", item.pr_number)
+                        format!(
+                            "Thread on PR #{} was already resolved on GitHub.",
+                            item.pr_number
+                        )
                     }
                     (false, false) => "Nothing to post.".into(),
                 })

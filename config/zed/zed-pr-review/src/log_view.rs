@@ -2,7 +2,7 @@
 //! change of working-copy identity brings @ back into view automatically.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Stdout, Write};
+use std::io::{self, Stdout};
 use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -26,7 +26,8 @@ use crate::ci_status::{self, CiBadge, CiRequest};
 use crate::feedback::{self, ThreadBadgeRequest};
 use crate::log_data::{self, Revision, RevisionSpan, Snapshot};
 use crate::model::PrLink;
-use crate::tui::{Screen, plain_status};
+use crate::tui::{Screen, copy_to_clipboard, plain_status};
+use crate::tui_select::{ReleaseOutcome, SelectablePane, TextSelection, format_copied_status};
 
 const REFRESH: Duration = Duration::from_millis(500);
 
@@ -431,8 +432,11 @@ fn draw(
     thread_badges: &HashMap<String, usize>,
     status: &str,
     editing: bool,
+    selection: &TextSelection,
+    panes: &mut Vec<SelectablePane>,
 ) -> Result<Rect> {
     let mut body = Rect::default();
+    panes.clear();
     terminal.draw(|frame| {
         let area = frame.area();
         body = Rect::new(area.x, area.y.saturating_add(1), area.width, area.height.saturating_sub(3));
@@ -476,6 +480,7 @@ fn draw(
                     }
                 }
             }
+            panes.push(SelectablePane::from_lines(body, &lines, view.left));
             frame.render_widget(Paragraph::new(Text::from(lines)).scroll((0, view.left.min(u16::MAX as usize) as u16)), body);
             for span in &snapshot.revisions {
                 if span.row < view.top || span.row >= view.top + view.height {
@@ -518,12 +523,25 @@ fn draw(
                 Rect::new(area.x, area.y + area.height - 2, area.width, 1));
         }
         if area.height >= 3 {
-            frame.render_widget(Paragraph::new("Click ID: edit · Click bookmark: copy · Click #PR / o: open PR · j/k/wheel: scroll · Tab/Enter: select/edit · @: current · r: refresh · q: quit")
+            frame.render_widget(Paragraph::new("Click ID: edit · Click bookmark: copy · Drag: select & copy · Click #PR / o: open PR · j/k/wheel: scroll · @: current · r: refresh · q: quit")
                 .style(Style::default().fg(Color::DarkGray)),
                 Rect::new(area.x, area.y + area.height - 1, area.width, 1));
         }
+        selection.highlight(frame.buffer_mut());
     })?;
     Ok(body)
+}
+
+pub(crate) fn is_valid_web_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('/')
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
@@ -531,6 +549,15 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
         log_data::is_valid_pr_url(url),
         "Refusing to open invalid PR URL"
     );
+    launch_browser(url)
+}
+
+pub(crate) fn open_web_url_in_browser(url: &str) -> Result<()> {
+    ensure!(is_valid_web_url(url), "Refusing to open invalid URL");
+    launch_browser(url)
+}
+
+fn launch_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut cmd = Command::new("open");
@@ -573,53 +600,6 @@ pub(crate) fn open_url_in_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn copy_to_clipboard(text: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-    #[cfg(windows)]
-    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
-
-    let mut last_error = None;
-    for &(program, args) in candidates {
-        match Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin
-                        .write_all(text.as_bytes())
-                        .with_context(|| format!("Failed to write to {program}"))?;
-                }
-                let status = child
-                    .wait()
-                    .with_context(|| format!("Failed waiting for {program}"))?;
-                ensure!(status.success(), "{program} exited with {status}");
-                return Ok(());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                last_error = Some(error);
-            }
-            Err(error) => {
-                return Err(error).with_context(|| format!("Failed to launch {program}"));
-            }
-        }
-    }
-    match last_error {
-        Some(error) => Err(error).context("No clipboard command found"),
-        None => bail!("No clipboard command available"),
-    }
-}
-
 /// Requires a terminal on stdin and stdout. The caller retains one-shot output
 /// for pipes, rather than trying to start a mouse interface without a terminal.
 pub fn run(root: &Path) -> Result<()> {
@@ -633,6 +613,8 @@ pub fn run(root: &Path) -> Result<()> {
     let mut thread_badges: HashMap<String, usize> = HashMap::new();
     let mut view = View::default();
     let mut click = Click::default();
+    let mut selection = TextSelection::default();
+    let mut panes: Vec<SelectablePane> = Vec::new();
     let mut pending = None;
     let mut busy = false;
     let mut editing = false;
@@ -745,7 +727,7 @@ pub fn run(root: &Path) -> Result<()> {
                     }
                     view.apply(snapshot);
                     if read_failed || status == "Loading jj l…" {
-                        status = if linked { "Mutable IDs are underlined. Shift-drag selects text." }
+                        status = if linked { "Mutable IDs are underlined. Drag to select and copy text." }
                             else { "This jj template has no linked IDs; use the standard change-ID formatter for clicks and @ tracking." }.into();
                     }
                     read_failed = false;
@@ -778,7 +760,7 @@ pub fn run(root: &Path) -> Result<()> {
                 requests.send(Job::Edit(target))?;
                 busy = true;
                 editing = true;
-            } else if Instant::now() >= next_refresh && !quit {
+            } else if Instant::now() >= next_refresh && !quit && !selection.is_active() {
                 requests.send(Job::Load)?;
                 busy = true;
             }
@@ -791,6 +773,8 @@ pub fn run(root: &Path) -> Result<()> {
                 &thread_badges,
                 &status,
                 editing || pending.is_some(),
+                &selection,
+                &mut panes,
             )?;
             dirty = false;
         }
@@ -800,15 +784,18 @@ pub fn run(root: &Path) -> Result<()> {
         let event = event::read()?;
         let mut target = None;
         let mut copy_bookmark = None;
+        let mut copy_selection = None;
         let mut open_link = None;
         match event {
             Event::Resize(_, _) => {
                 click.pressed = None;
+                selection.clear();
                 dirty = true;
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 dirty = true;
                 click.pressed = None;
+                selection.clear();
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => quit = true,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -864,42 +851,75 @@ pub fn run(root: &Path) -> Result<()> {
                     None
                 };
                 match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) if !editing && pending.is_none() => {
-                        click.press(mouse.column, mouse.row, hit)
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        selection.press(mouse.column, mouse.row, &panes);
+                        if !editing && pending.is_none() {
+                            click.press(mouse.column, mouse.row, hit);
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.pressed = None;
+                        if selection.drag(mouse.column, mouse.row) {
+                            dirty = true;
+                        }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        match click.release(mouse.column, mouse.row, hit) {
-                            Some(HitTarget::Revision(rev)) => target = Some(rev),
-                            Some(HitTarget::Bookmark(name)) => copy_bookmark = Some(name),
-                            Some(HitTarget::PrLink(link)) => open_link = Some(link),
-                            None => {}
+                        match selection.release(mouse.column, mouse.row, &panes) {
+                            ReleaseOutcome::Selected(text) => {
+                                click.pressed = None;
+                                copy_selection = Some(text);
+                                dirty = true;
+                            }
+                            ReleaseOutcome::EmptyDrag => {
+                                click.pressed = None;
+                                dirty = true;
+                            }
+                            ReleaseOutcome::Click => {
+                                match click.release(mouse.column, mouse.row, hit) {
+                                    Some(HitTarget::Revision(rev)) => target = Some(rev),
+                                    Some(HitTarget::Bookmark(name)) => copy_bookmark = Some(name),
+                                    Some(HitTarget::PrLink(link)) => open_link = Some(link),
+                                    None => {}
+                                }
+                            }
                         }
                     }
                     MouseEventKind::Drag(_) => click.pressed = None,
                     MouseEventKind::ScrollUp if inside => {
                         view.scroll(-3, 0);
                         click.pressed = None;
+                        selection.clear();
                         dirty = true;
                     }
                     MouseEventKind::ScrollDown if inside => {
                         view.scroll(3, 0);
                         click.pressed = None;
+                        selection.clear();
                         dirty = true;
                     }
                     MouseEventKind::ScrollLeft if inside => {
                         view.scroll(0, -4);
                         click.pressed = None;
+                        selection.clear();
                         dirty = true;
                     }
                     MouseEventKind::ScrollRight if inside => {
                         view.scroll(0, 4);
                         click.pressed = None;
+                        selection.clear();
                         dirty = true;
                     }
                     _ => {}
                 }
             }
             _ => {}
+        }
+        if let Some(text) = copy_selection.filter(|_| !quit) {
+            dirty = true;
+            status = match copy_to_clipboard(&text) {
+                Ok(()) => format_copied_status(&text),
+                Err(error) => format!("Cannot copy selection: {error:#}"),
+            };
         }
         if let Some(name) = copy_bookmark.filter(|_| !quit) {
             dirty = true;

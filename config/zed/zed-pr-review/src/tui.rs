@@ -1,11 +1,12 @@
 //! Shared terminal session lifecycle, signal handling, and status sanitization
 //! for the interactive TUI views (`log_view`, `feedback_view`, `review_menu`).
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use crossterm::cursor::Show;
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
@@ -122,4 +123,51 @@ pub(crate) fn plain_status(value: &str) -> String {
         .take(500)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+pub(crate) fn copy_to_clipboard(text: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    #[cfg(windows)]
+    let candidates: &[(&str, &[&str])] = &[("clip", &[])];
+
+    let mut last_error = None;
+    for &(program, args) in candidates {
+        match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(text.as_bytes())
+                        .with_context(|| format!("Failed to write to {program}"))?;
+                }
+                let status = child
+                    .wait()
+                    .with_context(|| format!("Failed waiting for {program}"))?;
+                ensure!(status.success(), "{program} exited with {status}");
+                return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                last_error = Some(error);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Failed to launch {program}"));
+            }
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).context("No clipboard command found"),
+        None => bail!("No clipboard command available"),
+    }
 }

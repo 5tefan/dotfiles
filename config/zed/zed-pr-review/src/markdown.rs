@@ -3,11 +3,22 @@
 //! Used by the `ctrl-shift-f` feedback viewer to render GitHub review comments,
 //! staged replies, and staged review comments as styled terminal preview lines.
 
+use std::ops::Range;
+
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use crate::highlight::{highlight_code_line, sanitize_ansi, sanitize_inline};
+use crate::log_view::is_valid_web_url;
+
+/// A validated `http(s)` hyperlink anchored to a byte range on a rendered logical line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkRange {
+    pub(crate) line: usize,
+    pub(crate) bytes: Range<usize>,
+    pub(crate) url: String,
+}
 
 #[derive(Clone, Copy)]
 enum ListKind {
@@ -31,12 +42,24 @@ struct LinkState {
 ///
 /// `base_style` is applied to normal prose (e.g. `Color::Green` for local staged replies).
 /// `default_code_ext` is used to syntax-highlight GitHub ```` ```suggestion ```` blocks.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn render_markdown(
     input: &str,
     indent: &str,
     base_style: Style,
     default_code_ext: Option<&str>,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_links(input, indent, base_style, default_code_ext).0
+}
+
+/// Render Markdown text into styled `ratatui` lines together with all detected
+/// `http(s)` link ranges (Markdown links, autolinks, images, and bare URLs).
+pub(crate) fn render_markdown_with_links(
+    input: &str,
+    indent: &str,
+    base_style: Style,
+    default_code_ext: Option<&str>,
+) -> (Vec<Line<'static>>, Vec<LinkRange>) {
     let cleaned = sanitize_ansi(input);
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
@@ -47,6 +70,7 @@ pub(crate) fn render_markdown(
         base_style,
         default_code_ext: default_code_ext.map(str::to_owned),
         lines: Vec::new(),
+        links: Vec::new(),
         current_spans: Vec::new(),
         style_stack: vec![base_style],
         quote_depth: 0,
@@ -71,6 +95,7 @@ struct Renderer {
     base_style: Style,
     default_code_ext: Option<String>,
     lines: Vec<Line<'static>>,
+    links: Vec<LinkRange>,
     current_spans: Vec<Span<'static>>,
     style_stack: Vec<Style>,
     quote_depth: usize,
@@ -132,9 +157,107 @@ impl Renderer {
 
     fn flush_line(&mut self) {
         if !self.current_spans.is_empty() {
+            let line_idx = self.lines.len();
             let spans = std::mem::take(&mut self.current_spans);
+            let spans = self.linkify_bare_urls(line_idx, spans);
             self.lines.push(Line::from(spans));
         }
+    }
+
+    fn linkify_bare_urls(
+        &mut self,
+        line_idx: usize,
+        spans: Vec<Span<'static>>,
+    ) -> Vec<Span<'static>> {
+        let mut full = String::new();
+        for span in &spans {
+            full.push_str(span.content.as_ref());
+        }
+        let bare = find_bare_urls(&full);
+        if bare.is_empty() {
+            return spans;
+        }
+        // Filter out bare URLs that already overlap an explicit Markdown link/image on this line.
+        let new_ranges: Vec<Range<usize>> =
+            bare.into_iter()
+                .filter(|r| {
+                    !self.links.iter().any(|l| {
+                        l.line == line_idx && l.bytes.start < r.end && r.start < l.bytes.end
+                    })
+                })
+                .collect();
+        if new_ranges.is_empty() {
+            return spans;
+        }
+        for range in &new_ranges {
+            let url = &full[range.clone()];
+            self.record_link(line_idx, range.clone(), url);
+        }
+
+        let mut out = Vec::with_capacity(spans.len() + new_ranges.len() * 2);
+        let mut pos = 0usize;
+        for span in spans {
+            let span_len = span.content.len();
+            let span_start = pos;
+            let span_end = pos + span_len;
+            pos = span_end;
+
+            // Leave inline code (Yellow) styled as code; style prose bare URLs cyan + underlined.
+            if span.style.fg == Some(Color::Yellow) || span_len == 0 {
+                out.push(span);
+                continue;
+            }
+
+            let mut cursor = span_start;
+            for range in &new_ranges {
+                if range.end <= span_start {
+                    continue;
+                }
+                if range.start >= span_end {
+                    break;
+                }
+                let s = range.start.max(span_start);
+                let e = range.end.min(span_end);
+                if cursor < s {
+                    out.push(Span::styled(full[cursor..s].to_owned(), span.style));
+                }
+                if s < e {
+                    let link_style = span
+                        .style
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::UNDERLINED);
+                    out.push(Span::styled(full[s..e].to_owned(), link_style));
+                }
+                cursor = e;
+            }
+            if cursor < span_end {
+                out.push(Span::styled(full[cursor..span_end].to_owned(), span.style));
+            }
+        }
+        out
+    }
+
+    fn current_line_len(&self) -> usize {
+        self.current_spans.iter().map(|s| s.content.len()).sum()
+    }
+
+    fn record_link(&mut self, line: usize, bytes: Range<usize>, url: &str) {
+        if bytes.is_empty() || !is_valid_web_url(url) {
+            return;
+        }
+        if let Some(prev) = self.links.last_mut()
+            && prev.line == line
+            && prev.url == url
+            && prev.bytes.end == bytes.start
+        {
+            prev.bytes.end = bytes.end;
+            return;
+        }
+        self.links.push(LinkRange {
+            line,
+            bytes,
+            url: url.to_owned(),
+        });
     }
 
     fn push_text(&mut self, text: &str, style: Style) {
@@ -145,6 +268,16 @@ impl Renderer {
                 // Image alt text is rendered on End(Image).
                 return;
             }
+            let url = link.url.clone();
+            if clean.is_empty() {
+                return;
+            }
+            self.ensure_line_started();
+            let start = self.current_line_len();
+            let end = start + clean.len();
+            self.current_spans.push(Span::styled(clean, style));
+            self.record_link(self.lines.len(), start..end, &url);
+            return;
         }
         if clean.is_empty() {
             return;
@@ -414,10 +547,16 @@ impl Renderer {
                     && link.url != link.label
                 {
                     self.ensure_line_started();
-                    self.current_spans.push(Span::styled(
-                        format!(" ({})", link.url),
-                        Style::default().fg(Color::DarkGray),
-                    ));
+                    let start = self.current_line_len();
+                    let rendered = format!(" ({})", link.url);
+                    self.current_spans
+                        .push(Span::styled(rendered, Style::default().fg(Color::DarkGray)));
+                    // Link the URL portion inside the parentheses (` (` is 2 bytes).
+                    self.record_link(
+                        self.lines.len(),
+                        (start + 2)..(start + 2 + link.url.len()),
+                        &link.url,
+                    );
                 }
             }
             TagEnd::Image => {
@@ -428,13 +567,22 @@ impl Renderer {
                     } else {
                         format!("[image: {}]", img.label)
                     };
+                    let label_start = self.current_line_len();
+                    let label_end = label_start + label.len();
                     self.current_spans
                         .push(Span::styled(label, Style::default().fg(Color::Magenta)));
+                    self.record_link(self.lines.len(), label_start..label_end, &img.url);
                     if !img.url.is_empty() {
+                        let url_wrapper_start = self.current_line_len();
                         self.current_spans.push(Span::styled(
                             format!(" ({})", img.url),
                             Style::default().fg(Color::DarkGray),
                         ));
+                        self.record_link(
+                            self.lines.len(),
+                            (url_wrapper_start + 2)..(url_wrapper_start + 2 + img.url.len()),
+                            &img.url,
+                        );
                     }
                 }
             }
@@ -488,14 +636,24 @@ impl Renderer {
         header.push(Span::styled(header_label, header_style));
         self.lines.push(Line::from(header));
 
-        let ext = lang_to_ext(&cb.lang, self.default_code_ext.as_deref());
+        let ext = lang_to_ext(&cb.lang, self.default_code_ext.as_deref()).to_owned();
         let trimmed = cb.buf.strip_suffix('\n').unwrap_or(&cb.buf);
         for raw_line in trimmed.split('\n') {
             let clean = sanitize_inline(raw_line.strip_suffix('\r').unwrap_or(raw_line));
             let mut spans = self.make_prefix();
             spans.push(Span::styled("│ ", Style::default().fg(border_color)));
-            spans.extend(highlight_code_line(&clean, ext));
+            let prefix_len: usize = spans.iter().map(|s| s.content.len()).sum();
+            let line_idx = self.lines.len();
+            spans.extend(highlight_code_line(&clean, &ext));
             self.lines.push(Line::from(spans));
+            for range in find_bare_urls(&clean) {
+                let url = &clean[range.clone()];
+                self.record_link(
+                    line_idx,
+                    (prefix_len + range.start)..(prefix_len + range.end),
+                    url,
+                );
+            }
         }
 
         let mut footer = self.make_prefix();
@@ -503,10 +661,69 @@ impl Renderer {
         self.lines.push(Line::from(footer));
     }
 
-    fn finish(mut self) -> Vec<Line<'static>> {
+    fn finish(mut self) -> (Vec<Line<'static>>, Vec<LinkRange>) {
         self.flush_line();
-        self.lines
+        (self.lines, self.links)
     }
+}
+
+fn find_bare_urls(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut search_from = 0usize;
+    while search_from < text.len() {
+        let rest = &text[search_from..];
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let rel_start = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = search_from + rel_start;
+        let tail = &text[start..];
+        let raw_len = tail
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`')
+            })
+            .unwrap_or(tail.len());
+        let mut end = start + raw_len;
+        while end > start {
+            let candidate = &text[start..end];
+            let Some(last) = candidate.chars().next_back() else {
+                break;
+            };
+            let should_trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => {
+                    let opens = candidate.chars().filter(|&c| c == '(').count();
+                    let closes = candidate.chars().filter(|&c| c == ')').count();
+                    closes > opens
+                }
+                ']' => {
+                    let opens = candidate.chars().filter(|&c| c == '[').count();
+                    let closes = candidate.chars().filter(|&c| c == ']').count();
+                    closes > opens
+                }
+                '}' => {
+                    let opens = candidate.chars().filter(|&c| c == '{').count();
+                    let closes = candidate.chars().filter(|&c| c == '}').count();
+                    closes > opens
+                }
+                _ => false,
+            };
+            if should_trim {
+                end -= last.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if is_valid_web_url(&text[start..end]) {
+            out.push(start..end);
+        }
+        search_from = (start + raw_len).max(start + 1);
+    }
+    out
 }
 
 fn lang_to_ext<'a>(lang: &'a str, default_ext: Option<&'a str>) -> &'a str {
@@ -678,6 +895,36 @@ mod tests {
         let md = format!("\x1b[31m{long}\x1b[0m");
         let lines = render_markdown(&md, "", Style::default(), None);
         assert_eq!(line_text(&lines[0]), long);
+    }
+
+    #[test]
+    fn detects_markdown_links_bare_urls_and_ignores_unsafe_schemes() {
+        let md = "See [the docs](https://example.com/docs), (https://en.wikipedia.org/wiki/Rust_(lang)), http://localhost:3000/test. Ignore [bad](javascript:alert(1)) and file:///etc/passwd.";
+        let (lines, links) = render_markdown_with_links(md, "  ", Style::default(), None);
+        let text = line_text(&lines[0]);
+
+        let extracted: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (&text[l.bytes.clone()], l.url.as_str()))
+            .collect();
+        assert_eq!(
+            extracted,
+            vec![
+                ("the docs", "https://example.com/docs"),
+                ("https://example.com/docs", "https://example.com/docs"),
+                (
+                    "https://en.wikipedia.org/wiki/Rust_(lang)",
+                    "https://en.wikipedia.org/wiki/Rust_(lang)"
+                ),
+                ("http://localhost:3000/test", "http://localhost:3000/test"),
+            ]
+        );
+        // Bare URLs in prose are styled cyan + underlined.
+        assert!(lines[0].spans.iter().any(|s| {
+            s.content == "http://localhost:3000/test"
+                && s.style.fg == Some(Color::Cyan)
+                && s.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
     }
 
     #[test]

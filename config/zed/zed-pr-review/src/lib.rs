@@ -18,3 +18,4 @@ pub mod stack;
 pub mod store;
 pub mod submit;
 pub mod tui;
+pub mod tui_select;
